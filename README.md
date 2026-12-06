@@ -11,17 +11,44 @@ Run commands, install packages, compile code, automate browsers, transfer files,
 - OAuth gateway: authenticated access over HTTPS.
 - MinIO: private storage for snapshots and reusable image backups, **not** running sandbox disks.
 
-```text
-ChatGPT / MCP client
-        |
-    HTTPS + OAuth
-        |
-      FastMCP
-        |
-     Sandboxd ------ MinIO (snapshots / image backups)
-        |
-   Linux sandboxes
+## Architecture
+
+```mermaid
+flowchart TD
+    Client["ChatGPT / MCP client"] -->|HTTPS| Proxy["Reverse proxy"]
+
+    subgraph Stack["Sandbox Bridge — Docker Compose"]
+        Gateway["OAuth gateway<br/>Host :8112 → container :8080<br/>Authentication"]
+        MCP["FastMCP<br/>Private :8114<br/>28 API tools + 15 custom tools"]
+        Daemon["Sandboxd<br/>Private REST :8070<br/>Isolation and resource limits"]
+        MinIO[("MinIO :9000<br/>Snapshots and image backups")]
+        OAuthData[("OAuth state")]
+        Images[("Local base images")]
+        State[("Writable sandbox disks")]
+
+        Gateway -->|Internal bearer token| MCP
+        MCP -->|REST API + bearer token| Daemon
+        Daemon <-->|Private S3 network| MinIO
+        Gateway --- OAuthData
+        Daemon --- Images
+        Daemon --- State
+
+        subgraph Workloads["Isolated Linux workloads"]
+            S1["Sandbox A"]
+            S2["Sandbox B"]
+            S3["Sandbox ..."]
+        end
+        Daemon --> S1
+        Daemon --> S2
+        Daemon --> S3
+    end
+
+    Proxy --> Gateway
 ```
+
+The four services run together. Sandboxd executes workloads locally; FastMCP exposes the reviewed tools; the OAuth gateway authenticates clients; MinIO preserves snapshots and promoted-image backups.
+
+Optional application previews use a separate listener (host port `18081` → daemon port `8081`) and their own wildcard HTTPS domain, not the OAuth endpoint.
 
 ## Deploy
 
