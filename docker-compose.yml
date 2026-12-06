@@ -1,0 +1,206 @@
+x-sandboxd-build: &sandboxd-build
+  context: "https://github.com/Xalalau/sandboxd-fastmcp.git#${SANDBOXD_FASTMCP_REF:-main}"
+  args:
+    SANDBOXD_REF: ${SANDBOXD_REF:-bbc3f8da317ac51d047d69beed30f5a20aadb174}
+
+services:
+  sandboxd:
+    build:
+      <<: *sandboxd-build
+      target: daemon
+
+    container_name: sandboxd
+    restart: unless-stopped
+    privileged: true
+    cgroup: private
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8070}:${HTTP_PORT:-8070}"
+
+    # Read variables from the Compose project environment (or stack manager).
+    # No physical .env file is required. Unset optional keys use daemon defaults.
+    environment:
+      APP_API_KEYS: ${APP_API_KEYS:?required}
+      APP_ENV: ${APP_ENV:-production}
+      APP_NAME:
+      LOG_LEVEL:
+      APP_BASE_URL:
+      APP_DOCS_ENABLED:
+      UI_ENABLED:
+      APP_CORS_ALLOWED_ORIGINS:
+
+      HTTP_HOST: ${HTTP_HOST:-0.0.0.0}
+      HTTP_PORT: ${HTTP_PORT:-8070}
+      HTTP_READ_TIMEOUT:
+      HTTP_WRITE_TIMEOUT:
+      HTTP_STREAM_WRITE_TIMEOUT:
+      HTTP_BODY_LIMIT:
+
+      # Engine and resource limits
+      SANDBOX_STATE_DIR: ${SANDBOX_STATE_DIR:-/var/lib/sandboxd}
+      SANDBOX_IMAGES_DIR:
+      SANDBOX_NODE_ID:
+      SANDBOX_DEFAULT_IMAGE:
+      SANDBOX_CGROUP_ROOT:
+      SANDBOX_MAX_SANDBOXES:
+      SANDBOX_DEFAULT_CPU_MILLIS:
+      SANDBOX_MAX_CPU_MILLIS:
+      SANDBOX_DEFAULT_MEMORY_MB:
+      SANDBOX_MAX_MEMORY_MB:
+      SANDBOX_STORAGE_DRIVER:
+      SANDBOX_STORAGE_FS:
+      SANDBOX_DEFAULT_STORAGE_MB:
+      SANDBOX_MAX_STORAGE_MB:
+      SANDBOX_DEFAULT_PIDS:
+      SANDBOX_MAX_PIDS:
+
+      # Lifetime and isolation
+      SANDBOX_DEFAULT_TTL:
+      SANDBOX_MAX_TTL:
+      SANDBOX_IDLE_TIMEOUT:
+      SANDBOX_REAPER_INTERVAL:
+      SANDBOX_TOMBSTONE_TTL:
+      SANDBOX_DESTROY_TIMEOUT:
+      SANDBOX_UID_MAP_BASE:
+      SANDBOX_UID_MAP_SIZE:
+      SANDBOX_EXEC_UID:
+      SANDBOX_EXEC_GID:
+      SANDBOX_SECCOMP_ENABLED:
+      SANDBOX_DEFAULT_USER:
+
+      # Execution and file limits
+      SANDBOX_EXEC_DEFAULT_TIMEOUT:
+      SANDBOX_EXEC_MAX_TIMEOUT:
+      SANDBOX_EXEC_MAX_OUTPUT_BYTES:
+      SANDBOX_EXEC_MAX_CONCURRENT:
+      SANDBOX_EXEC_MAX_SESSIONS:
+      SANDBOX_EXEC_MAX_TERMINALS:
+      SANDBOX_TERMINAL_DETACH_TIMEOUT:
+      SANDBOX_FILE_MAX_BYTES:
+
+      # Networking
+      SANDBOX_NETWORK_ENABLED:
+      SANDBOX_NETWORK_BRIDGE:
+      SANDBOX_NETWORK_CIDR:
+      SANDBOX_NETWORK_DNS:
+      SANDBOX_NETWORK_EGRESS_DENY:
+      SANDBOX_NETWORK_IP_FORWARD:
+
+      # Snapshots and S3 credentials (optional)
+      SNAPSHOT_ENABLED:
+      SNAPSHOT_S3_BUCKET:
+      SNAPSHOT_S3_REGION:
+      SNAPSHOT_S3_ENDPOINT:
+      SNAPSHOT_S3_PREFIX:
+      SNAPSHOT_S3_PATH_STYLE:
+      SNAPSHOT_S3_ACCELERATE:
+      SNAPSHOT_TEMP_DIR:
+      SNAPSHOT_TIMEOUT:
+      SNAPSHOT_MAX_BYTES:
+      SNAPSHOT_MAX_CONCURRENT:
+      SNAPSHOT_SETTINGS_DIR:
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
+      AWS_REGION:
+      AWS_DEFAULT_REGION:
+      AWS_PROFILE:
+      AWS_CONFIG_FILE:
+      AWS_SHARED_CREDENTIALS_FILE:
+      AWS_ROLE_ARN:
+      AWS_WEB_IDENTITY_TOKEN_FILE:
+      AWS_EC2_METADATA_DISABLED:
+
+      # Application previews
+      PREVIEW_ENABLED:
+      PREVIEW_ADDRESS:
+      PREVIEW_BASE_URL:
+      PREVIEW_TTL:
+      PREVIEW_MAX_SESSIONS:
+
+      # Telemetry
+      TELEMETRY_ENABLED:
+      TELEMETRY_METRICS_ENABLED:
+      OTEL_EXPORTER_OTLP_ENDPOINT:
+      OTEL_EXPORTER_OTLP_PROTOCOL:
+      OTEL_EXPORTER_OTLP_INSECURE:
+      OTEL_EXPORTER_OTLP_HEADERS:
+      OTEL_TRACES_SAMPLER_RATIO:
+
+    volumes:
+      - sandboxd-data:/var/lib/sandboxd
+
+  sandboxd-mcp:
+    build:
+      <<: *sandboxd-build
+      target: mcp
+
+    container_name: sandboxd-mcp
+    restart: unless-stopped
+
+    depends_on:
+      - sandboxd
+
+    environment:
+      SANDBOXD_URL: http://sandboxd:${HTTP_PORT:-8070}
+      SANDBOXD_API_KEY: ${APP_API_KEYS:?required}
+      MCP_API_KEY: ${MCP_API_KEY:?required}
+      MCP_TOOL_WHITELIST: ${MCP_TOOL_WHITELIST-all}
+      MCP_TOOL_BLACKLIST: ${MCP_TOOL_BLACKLIST-}
+      FILE_ARCHIVE_MAX_EXPANDED_BYTES: ${FILE_ARCHIVE_MAX_EXPANDED_BYTES:-67108864}
+      FILE_ARCHIVE_MAX_ENTRIES: ${FILE_ARCHIVE_MAX_ENTRIES:-2048}
+      FILE_IMAGE_MAX_BYTES: ${FILE_IMAGE_MAX_BYTES:-4194304}
+      FILE_UPLOAD_MAX_BYTES: ${FILE_UPLOAD_MAX_BYTES:-10485760}
+      FILE_DOWNLOAD_MAX_BYTES: ${FILE_DOWNLOAD_MAX_BYTES:-8388608}
+      FILE_INGRESS_ALLOWED_HOSTS: ${FILE_INGRESS_ALLOWED_HOSTS:-files.oaiusercontent.com}
+
+    expose:
+      - "8114"
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${MCP_MEMORY_LIMIT:-1g}
+    pids_limit: 128
+
+  mcp-oauth-gateway:
+    image: ghcr.io/xnyzer/mcp-oauth-gateway:0.5.0
+    container_name: mcp-oauth-gateway
+    restart: unless-stopped
+
+    depends_on:
+      - sandboxd-mcp
+
+    ports:
+      - "${MCP_OAUTH_BIND_IP:-127.0.0.1}:${MCP_OAUTH_PORT:-8112}:8080"
+
+    environment:
+      EXTERNAL_URL: ${EXTERNAL_URL:?required}
+      NO_AUTO_TLS: "true"
+      LISTEN: ":8080"
+      DATA_PATH: /data
+
+      PASSWORD: ${MCP_OAUTH_PASSWORD:?required}
+      PROXY_BEARER_TOKEN: ${MCP_API_KEY:?required}
+      TRUSTED_PROXIES: ${NPM_PROXY_IP:-}
+
+      CIMD_ENABLED: "false"
+      DCR_ENABLED: "true"
+      OIDC_DISCOVERY_MIRROR: "true"
+
+    command:
+      - "http://sandboxd-mcp:8114"
+
+    volumes:
+      - oauth-data:/data
+
+volumes:
+  sandboxd-data:
+  oauth-data:

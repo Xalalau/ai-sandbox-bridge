@@ -1,0 +1,8 @@
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+*.zip
+*.tar.gz
+novidades.sh*
