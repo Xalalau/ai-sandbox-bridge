@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -171,6 +172,52 @@ class ExtrasTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second['has_more'])
         # State is durable across a new MCP helper instance, while sandbox lives.
         self.assertEqual((await Jobs(self.rest,self.rest.files,self.root+'/jobs').status('sbx_1',j['job_id']))['exit_code'],7)
+
+    async def test_job_exit_marker_created_during_pid_probe(self):
+        # Reproduce the race deterministically: the worker publishes its exit
+        # marker and disappears after the first marker check but before kill -0.
+        for code in (0, 7):
+            with self.subTest(exit_code=code):
+                job_id = 'job_' + f'{code:032x}'
+                jobs = Jobs(self.rest, self.rest.files, self.root+'/race-jobs')
+                p = jobs.paths(job_id)
+                Path(p['dir']).mkdir(parents=True)
+                session = await self.rest('POST', '/sandboxes/sbx_1/sessions', {})
+                session_id = session['id']
+                Path(p['meta']).write_text(json.dumps({'session_id': session_id}))
+                Path(p['pid']).write_text('12345\n')
+                probes = []
+
+                async def race_rest(method, path, body=None, *, params=None):
+                    if method == 'POST' and path.endswith('/exec') and 'kill -0' in body.get('command', ''):
+                        probes.append(True)
+                        # A shell function replaces the liveness probe only in
+                        # this fixture, without depending on scheduler timing.
+                        tmp = shlex.quote(p['exit']+'.tmp')
+                        done = shlex.quote(p['exit'])
+                        prefix = f'kill() {{ printf "%s\\n" {code} > {tmp} && mv -f -- {tmp} {done}; return 1; }}; '
+                        body = dict(body, command=prefix+body['command'])
+                    return await self.rest(method, path, body, params=params)
+
+                jobs.rest = race_rest
+                state = await jobs.status('sbx_1', job_id)
+                self.assertEqual(probes, [True])
+                self.assertEqual(state['state'], 'succeeded' if code == 0 else 'failed')
+                self.assertEqual(state['exit_code'], code)
+                self.assertNotIn(session_id, self.rest.sessions)
+
+    async def test_job_missing_exit_marker_is_interrupted(self):
+        jobs = Jobs(self.rest, self.rest.files, self.root+'/missing-jobs')
+        job_id = 'job_' + 'f'*32
+        p = jobs.paths(job_id)
+        Path(p['dir']).mkdir(parents=True)
+        session = await self.rest('POST', '/sandboxes/sbx_1/sessions', {})
+        Path(p['meta']).write_text(json.dumps({'session_id': session['id']}))
+        # No PID or exit marker means the worker never started or was interrupted.
+        state = await jobs.status('sbx_1', job_id)
+        self.assertEqual(state['state'], 'interrupted')
+        self.assertNotIn('exit_code', state)
+        self.assertNotIn(session['id'], self.rest.sessions)
 
     async def test_job_cancel(self):
         jobs=Jobs(self.rest,self.rest.files,self.root+'/jobs')

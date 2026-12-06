@@ -291,12 +291,17 @@ class Jobs:
         q = shlex.quote
         # Only a numeric, positive PID is ever passed to kill -0. Cancellation uses
         # the daemon session API, never an unchecked PID.
-        command = (f'if [ -f {q(p["exit"])} ]; then printf "finished "; cat -- {q(p["exit"])}; '
-                   f'elif [ -f {q(p["cancel"])} ]; then echo cancelled; '
+        # A worker can publish its exit marker and disappear between the first
+        # marker check and kill -0. Always recheck terminal markers after the
+        # liveness probe, before reporting an interruption or cleaning up.
+        command = (f'report_terminal() {{ if [ -f {q(p["exit"])} ]; then printf "finished "; cat -- {q(p["exit"])}; return 0; '
+                   f'elif [ -f {q(p["cancel"])} ]; then echo cancelled; return 0; fi; return 1; }}; '
+                   'if report_terminal; then :; '
                    f'elif [ -r {q(p["pid"])} ]; then pid=$(cat -- {q(p["pid"])}); '
-                   'case "$pid" in ""|*[!0-9]*) echo interrupted;; *) '
-                   'if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then echo running; else echo interrupted; fi;; esac; '
-                   'else echo interrupted; fi')
+                   'case "$pid" in ""|*[!0-9]*) report_terminal || echo interrupted;; *) '
+                   'if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then report_terminal || echo running; '
+                   'else report_terminal || echo interrupted; fi;; esac; '
+                   'else report_terminal || echo interrupted; fi')
         result = command_ok(await run_command(self.rest, sid, command=command), 'Could not inspect job')
         text = str(result.get('stdout','')).strip()
         if text in ('cancelled','running','interrupted'):
