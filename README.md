@@ -15,7 +15,8 @@ Run commands, install packages, compile code, automate browsers, transfer files,
 
 ```mermaid
 flowchart TD
-    Client["ChatGPT / MCP client"] -->|HTTPS| Proxy["Reverse proxy"]
+    Client["ChatGPT / MCP client"] -->|HTTPS| Firewall["Firewall / WAF<br/>IP, country and route policies"]
+    Firewall --> Proxy["Reverse proxy"]
 
     subgraph Stack["Sandbox Bridge — Docker Compose"]
         Gateway["OAuth gateway<br/>Host :8112 → container :8080<br/>Authentication"]
@@ -46,7 +47,7 @@ flowchart TD
     Proxy --> Gateway
 ```
 
-The four services run together. Sandboxd executes workloads locally; FastMCP exposes the reviewed tools; the OAuth gateway authenticates clients; MinIO preserves snapshots and promoted-image backups.
+The external firewall filters traffic before the reverse proxy and OAuth gateway. The four Compose services run together. Sandboxd executes workloads locally; FastMCP exposes the reviewed tools; the OAuth gateway authenticates clients; MinIO preserves snapshots and promoted-image backups.
 
 Optional application previews use a separate listener (host port `18081` → daemon port `8081`) and their own wildcard HTTPS domain, not the OAuth endpoint.
 
@@ -76,6 +77,14 @@ docker compose exec sandboxd-mcp python check_mcp.py
 ```
 
 Proxy your HTTPS domain to the OAuth gateway (default port `8112`), then connect your MCP client to the configured `EXTERNAL_URL`. Import a base Linux image using the [sandboxd CLI](https://github.com/bpradana/sandboxd) before creating sandboxes.
+
+## Firewall
+
+Place a WAF in front of the HTTPS endpoint and restrict direct access to the origin. Allow browser login only from countries or networks you trust; restrict OAuth back-channel and MCP requests to the client's published egress IPs.
+
+For ChatGPT, use the [official connector IP ranges](https://developers.openai.com/api/docs/guides/ip-addresses), not User-Agent strings as proof of identity. Keep OAuth enabled and rate-limit login and registration requests.
+
+[Cloudflare WAF rules and hardening guide](docs/firewall.md) — includes a deny-by-default rule, IP list setup, country filtering, and validation steps.
 
 ## Storage
 
