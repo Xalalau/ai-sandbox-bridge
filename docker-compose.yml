@@ -43,7 +43,7 @@ x-sandboxd-build: &sandboxd-build
     WORKDIR /src
     ARG SANDBOXD_FASTMCP_REF=main
 
-    RUN git clone https://github.com/Xalalau/sandboxd-fastmcp.git . \
+    RUN git clone https://github.com/Xalalau/ai-sandbox-bridge.git . \
         && git checkout "$$SANDBOXD_FASTMCP_REF"
 
     # Convert the selected revision's Swagger 2.0 spec at build time, not via a public API.

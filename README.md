@@ -1,4 +1,4 @@
-# Sandbox Bridge
+# AI Sandbox Bridge
 
 Self-hosted MCP bridge that gives ChatGPT and other AI agents isolated Linux sandboxes on your own infrastructure.
 
@@ -18,7 +18,7 @@ flowchart TD
     Client["ChatGPT / MCP client"] -->|HTTPS| Firewall["Firewall / WAF<br/>IP, country and route policies"]
     Firewall --> Proxy["Reverse proxy"]
 
-    subgraph Stack["Sandbox Bridge — Docker Compose"]
+    subgraph Stack["AI Sandbox Bridge — Docker Compose"]
         Gateway["OAuth gateway<br/>Host :8112 → container :8080<br/>Authentication"]
         MCP["FastMCP<br/>Private :8114<br/>28 API tools + 15 custom tools"]
         Daemon["Sandboxd<br/>Private REST :8070<br/>Isolation and resource limits"]
@@ -94,16 +94,16 @@ For easy backup and restoration, keep persistent data on a separate disk. Exampl
 
 ```dotenv
 # Persistent data
-MINIO_DATA_MOUNT=/srv/sandbox-bridge/minio
-OAUTH_DATA_MOUNT=/srv/sandbox-bridge/oauth
-SANDBOXD_IMAGES_MOUNT=/srv/sandbox-bridge/images
-SANDBOXD_SNAPSHOT_SETTINGS_MOUNT=/srv/sandbox-bridge/snapshot-settings
+MINIO_DATA_MOUNT=/srv/ai-sandbox-bridge/minio
+OAUTH_DATA_MOUNT=/srv/ai-sandbox-bridge/oauth
+SANDBOXD_IMAGES_MOUNT=/srv/ai-sandbox-bridge/images
+SANDBOXD_SNAPSHOT_SETTINGS_MOUNT=/srv/ai-sandbox-bridge/snapshot-settings
 
 # Temporary snapshot and restore files (exclude from backups)
-SANDBOXD_SNAPSHOT_TMP_MOUNT=/srv/sandbox-bridge/snapshot-tmp
+SANDBOXD_SNAPSHOT_TMP_MOUNT=/srv/ai-sandbox-bridge/snapshot-tmp
 
 # Optional: relocate disposable sandbox disks
-# SANDBOXD_DATA_MOUNT=/srv/sandbox-bridge/state
+# SANDBOXD_DATA_MOUNT=/srv/ai-sandbox-bridge/state
 ```
 
 | Mount | Purpose |
