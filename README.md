@@ -89,7 +89,7 @@ docker compose up -d --remove-orphans
 docker compose exec sandboxd-mcp python check_mcp.py
 ```
 
-Preserve the existing Compose project name and named volumes when migrating. Do not use `down -v`, which removes those volumes. Both `SANDBOXD_FASTMCP_REF` and `SANDBOXD_REF` default to `main` and can optionally be set to a branch, tag, or commit SHA. The daemon and its Swagger specification are built from the same selected upstream revision. The build converts Swagger 2 to OpenAPI 3 and runs tests before deployment.
+Preserve the existing Compose project name and stored data when migrating. Before upgrading from the older three-volume layout, follow the storage migration instructions below. Do not use `down -v` or delete the old volumes until the new layout has been verified. Both `SANDBOXD_FASTMCP_REF` and `SANDBOXD_REF` default to `main` and can optionally be set to a branch, tag, or commit SHA. The daemon and its Swagger specification are built from the same selected upstream revision. The build converts Swagger 2 to OpenAPI 3 and runs tests before deployment.
 
 To fetch the latest upstream code rather than reuse a cached Git checkout, run:
 
@@ -99,9 +99,52 @@ docker compose build --no-cache sandboxd sandboxd-mcp
 
 A moving branch can introduce breaking API changes. The reviewed tool catalog remains fail-closed, and incompatible schema changes can fail the build. Refresh the tool list in your MCP client after changes.
 
+## Storage configuration
+
+All six persistent storage sources are independently configurable through the project environment. The defaults are named Docker volumes. Set any source variable to an **absolute host directory** to use a real bind mount instead. Named volumes not used by the resolved Compose project are pruned from its configuration, so no new named volume is required for a bind. Previously created volumes are not automatically deleted. You can mix the two modes; for named volumes, use the default names declared below.
+
+| Source variable | Default named volume | Default container path | Contents |
+|---|---|---|---|
+| `SANDBOXD_DATA_MOUNT` | `sandboxd-data` | `/var/lib/sandboxd` | Engine state and disposable sandbox disks under `sandboxes/` |
+| `SANDBOXD_IMAGES_MOUNT` | `sandboxd-images` | `/var/lib/sandboxd/images` | Imported and locally materialized base images |
+| `SANDBOXD_SNAPSHOT_TMP_MOUNT` | `sandboxd-snapshot-tmp` | `/var/lib/sandboxd/snapshot-tmp` | Temporary snapshot and restore archives |
+| `SANDBOXD_SNAPSHOT_SETTINGS_MOUNT` | `sandboxd-snapshot-settings` | `/var/lib/sandboxd/cloud-storage` | Encrypted cloud-storage settings and the encryption key |
+| `OAUTH_DATA_MOUNT` | `oauth-data` | `/data` | OAuth signing keys, client registrations and authentication state |
+| `MINIO_DATA_MOUNT` | `minio-data` | `/data` | S3 objects, snapshot manifests and promoted-image references |
+
+The daemon mount targets are also configurable through `SANDBOX_STATE_DIR`, `SANDBOX_IMAGES_DIR`, `SNAPSHOT_TEMP_DIR` and `SNAPSHOT_SETTINGS_DIR`. Compose uses the same resolved paths for the mount targets and the daemon environment. When the last three destination variables are unset, they are derived from the state directory. OAuth and MinIO retain their internal `/data` paths. FastMCP has no persistent mount; its temporary files are stored in tmpfs.
+
+Example with all six sources bound to separate directories on the Docker host:
+
+```dotenv
+SANDBOXD_DATA_MOUNT=/srv/sandboxd/state
+SANDBOXD_IMAGES_MOUNT=/srv/sandboxd/images
+SANDBOXD_SNAPSHOT_TMP_MOUNT=/srv/sandboxd/snapshot-tmp
+SANDBOXD_SNAPSHOT_SETTINGS_MOUNT=/srv/sandboxd/cloud-storage
+OAUTH_DATA_MOUNT=/srv/sandboxd/oauth
+MINIO_DATA_MOUNT=/srv/sandboxd/minio
+```
+
+Pre-create the host directories and use local filesystems compatible with the sandbox engine, such as ext4, XFS or btrfs. Do not reuse or overlap host mount sources. Preserve numeric ownership, modes and filesystem metadata. Base image files have UID-shifted ownership; never recursively chown them. The MinIO container runs as UID/GID 10001:10001, so a fresh MinIO bind directory must be writable by that identity. Preserve the existing OAuth directory ownership or use the gateway image's runtime identity for a fresh directory. Protect snapshot settings, OAuth data and MinIO data from unauthorized host access.
+
+### Migrating existing data
+
+Before deploying the six-mount layout, finish active snapshot operations and export or snapshot any work that needs to survive. Running sandboxes are disposable and cannot resume after a daemon restart. Stop the old stack without deleting its volumes. Copy data from the old volumes to the selected new locations, preserving numeric ownership, modes, hardlinks, symlinks, sparse files, extended attributes and ACLs (for example, using host-side `rsync -aHAXS --numeric-ids` as root). The following table assumes the previous default container layout:
+
+| Previous source | New storage |
+|---|---|
+| `sandboxd-data/` excluding `images/`, `snapshot-tmp/` and `cloud-storage/` | `SANDBOXD_DATA_MOUNT` |
+| `sandboxd-data/images/` | `SANDBOXD_IMAGES_MOUNT` |
+| `sandboxd-data/snapshot-tmp/` | `SANDBOXD_SNAPSHOT_TMP_MOUNT` (normally empty after all jobs finish) |
+| `sandboxd-data/cloud-storage/` | `SANDBOXD_SNAPSHOT_SETTINGS_MOUNT` |
+| `oauth-data/` | `OAUTH_DATA_MOUNT` |
+| `minio-data/` | `MINIO_DATA_MOUNT` |
+
+Use the actual source paths reported by `docker inspect` on the old containers before they are recreated. For an upgrade that keeps the old `sandboxd-data` volume, copy its three nested directories to their new mounts first; the new mounts hide the old directories. Do not copy into the same source directory. Keep the original project name, credentials, S3 bucket and prefix unless intentionally migrating them. Do not remove the old data until the images, snapshots and OAuth connection are confirmed working. If only the local image store is lost but MinIO is intact, a promoted image can be materialized again from its saved snapshot. Locally imported images that were never backed up must be reimported.
+
 ## Local snapshots (MinIO)
 
-The stack builds the original MinIO Community server and client from official archived release binaries, verifying SHA-256 checksums for amd64 and arm64. The project is no longer maintained; the bundled server is a historical release, not a supported or security-updated distribution. Keep it private, and consider a maintained S3 implementation if your security requirements change. MinIO runs without published host ports or a public console. The daemon and the store share the isolated `snapshots` Docker network. `minio-data` is a persistent named volume, separate from `sandboxd-data` and `oauth-data`.
+The stack builds the original MinIO Community server and client from official archived release binaries, verifying SHA-256 checksums for amd64 and arm64. The project is no longer maintained; the bundled server is a historical release, not a supported or security-updated distribution. Keep it private, and consider a maintained S3 implementation if your security requirements change. MinIO runs without published host ports or a public console. The daemon and the store share the isolated `snapshots` Docker network. `MINIO_DATA_MOUNT` selects persistent MinIO storage, independent of the daemon and OAuth storage.
 
 On first start, the container waits for MinIO, creates the configured bucket idempotently, and becomes healthy only after the bucket is available. The sandboxd service waits for this health check. The daemon defaults to `SNAPSHOT_ENABLED=true`, path-style S3 access at `http://minio:9000`, and one concurrent snapshot operation. Use the same Compose project name and preserve all volumes across upgrades. A saved or disconnected cloud-storage configuration in sandboxd takes precedence over environment settings; consult upstream documentation if snapshots remain disabled.
 

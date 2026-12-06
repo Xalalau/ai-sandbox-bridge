@@ -117,7 +117,7 @@ services:
 
       # Engine and resource limits
       SANDBOX_STATE_DIR: ${SANDBOX_STATE_DIR:-/var/lib/sandboxd}
-      SANDBOX_IMAGES_DIR:
+      SANDBOX_IMAGES_DIR: ${SANDBOX_IMAGES_DIR:-${SANDBOX_STATE_DIR:-/var/lib/sandboxd}/images}
       SANDBOX_NODE_ID:
       SANDBOX_DEFAULT_IMAGE:
       SANDBOX_CGROUP_ROOT:
@@ -173,11 +173,11 @@ services:
       SNAPSHOT_S3_PREFIX: ${SNAPSHOT_S3_PREFIX:-sandboxd/snapshots}
       SNAPSHOT_S3_PATH_STYLE: ${SNAPSHOT_S3_PATH_STYLE:-true}
       SNAPSHOT_S3_ACCELERATE: ${SNAPSHOT_S3_ACCELERATE:-false}
-      SNAPSHOT_TEMP_DIR:
+      SNAPSHOT_TEMP_DIR: ${SNAPSHOT_TEMP_DIR:-${SANDBOX_STATE_DIR:-/var/lib/sandboxd}/snapshot-tmp}
       SNAPSHOT_TIMEOUT:
       SNAPSHOT_MAX_BYTES:
       SNAPSHOT_MAX_CONCURRENT: ${SNAPSHOT_MAX_CONCURRENT:-1}
-      SNAPSHOT_SETTINGS_DIR:
+      SNAPSHOT_SETTINGS_DIR: ${SNAPSHOT_SETTINGS_DIR:-${SANDBOX_STATE_DIR:-/var/lib/sandboxd}/cloud-storage}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-sandboxd}}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:?set a strong MinIO password}}
       AWS_SESSION_TOKEN:
@@ -206,8 +206,12 @@ services:
       OTEL_EXPORTER_OTLP_HEADERS:
       OTEL_TRACES_SAMPLER_RATIO:
 
+    # Use a default named volume or an absolute host directory for each source.
     volumes:
-      - sandboxd-data:/var/lib/sandboxd
+      - "${SANDBOXD_DATA_MOUNT:-sandboxd-data}:${SANDBOX_STATE_DIR:-/var/lib/sandboxd}"
+      - "${SANDBOXD_IMAGES_MOUNT:-sandboxd-images}:${SANDBOX_IMAGES_DIR:-${SANDBOX_STATE_DIR:-/var/lib/sandboxd}/images}"
+      - "${SANDBOXD_SNAPSHOT_TMP_MOUNT:-sandboxd-snapshot-tmp}:${SNAPSHOT_TEMP_DIR:-${SANDBOX_STATE_DIR:-/var/lib/sandboxd}/snapshot-tmp}"
+      - "${SANDBOXD_SNAPSHOT_SETTINGS_MOUNT:-sandboxd-snapshot-settings}:${SNAPSHOT_SETTINGS_DIR:-${SANDBOX_STATE_DIR:-/var/lib/sandboxd}/cloud-storage}"
 
   minio:
     # The original MinIO Community binaries are archived. Build from verified
@@ -287,7 +291,7 @@ services:
     networks:
       - snapshots
     volumes:
-      - minio-data:/data
+      - "${MINIO_DATA_MOUNT:-minio-data}:/data"
     cap_drop:
       - ALL
     security_opt:
@@ -361,13 +365,17 @@ services:
       - "http://sandboxd-mcp:8114"
 
     volumes:
-      - oauth-data:/data
+      - "${OAUTH_DATA_MOUNT:-oauth-data}:/data"
 
 networks:
   snapshots:
     internal: true
 
+# Compose removes unused named volumes from the resolved project.
 volumes:
   sandboxd-data:
+  sandboxd-images:
+  sandboxd-snapshot-tmp:
+  sandboxd-snapshot-settings:
   oauth-data:
   minio-data:
