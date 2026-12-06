@@ -1,8 +1,8 @@
-# sandboxd-fastmcp
+# Sandbox Bridge
 
 Use ChatGPT in your web browser with a general-purpose Linux execution environment on a server **managed by you**. Install and run the command-line tools, compilers, interpreters, browsers, libraries, and development services your work requires, rather than being limited to a fixed catalog of built-in execution tools. Move workload execution, package installation, file processing, and application hosting to infrastructure you control instead of relying on OpenAI-hosted execution environments. ChatGPT still handles conversation and model inference; the sandbox executes the requested workloads, subject to your configured isolation, resource limits, network policy, and MCP client permissions.
 
-This alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd) exposes 28 tools generated from OpenAPI and 15 dedicated Python tools, for a total of 43. The sandboxd daemon remains unmodified and isolated. FastMCP replaces the original Go MCP server, Supergateway, and the aggregator. No Docker socket, sandbox volume sharing, or public file-transfer endpoints are required.
+Sandbox Bridge is an alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd) that exposes 28 tools generated from OpenAPI and 15 dedicated Python tools, for a total of 43. The sandboxd daemon remains unmodified and isolated. FastMCP replaces the original Go MCP server, Supergateway, and the aggregator. No Docker socket, sandbox volume sharing, or public file-transfer endpoints are required.
 
 ## Architecture
 
@@ -43,7 +43,7 @@ This alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd)
                   +---------------+---------------+
                                   |                   +--------------------+
                                   +------------------>| MinIO / :9000      |
-                                  |   Private S3      | Persistent storage |
+                                  |   Private S3      | Snapshots / images |
                                   |                   +--------------------+
                     +-------------+-------------+
                     |             |             |
@@ -58,7 +58,7 @@ This alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd)
 - Attachment ingress validates HTTPS destinations and pins public DNS addresses.
 - Downloads are embedded MCP resources; client support must be tested.
 - App previews use a dedicated listener and separate capability URLs. Never use them to bypass authenticated file transfer.
-- MinIO stores filesystem snapshots in a dedicated persistent volume on an internal-only network.
+- MinIO is used only as a private object store for filesystem snapshots and the backups behind promoted base images. Running sandboxes use local writable storage, and local base images are stored separately.
 
 ## Deployment
 
@@ -110,7 +110,7 @@ All six persistent storage sources are independently configurable through the pr
 | `SANDBOXD_SNAPSHOT_TMP_MOUNT` | `sandboxd-snapshot-tmp` | `/var/lib/sandboxd/snapshot-tmp` | Temporary snapshot and restore archives |
 | `SANDBOXD_SNAPSHOT_SETTINGS_MOUNT` | `sandboxd-snapshot-settings` | `/var/lib/sandboxd/cloud-storage` | Encrypted cloud-storage settings and the encryption key |
 | `OAUTH_DATA_MOUNT` | `oauth-data` | `/data` | OAuth signing keys, client registrations and authentication state |
-| `MINIO_DATA_MOUNT` | `minio-data` | `/data` | S3 objects, snapshot manifests and promoted-image references |
+| `MINIO_DATA_MOUNT` | `minio-data` | `/data` | Snapshot archives, manifests and promoted-image references only |
 
 The daemon mount targets are also configurable through `SANDBOX_STATE_DIR`, `SANDBOX_IMAGES_DIR`, `SNAPSHOT_TEMP_DIR` and `SNAPSHOT_SETTINGS_DIR`. Compose uses the same resolved paths for the mount targets and the daemon environment. When the last three destination variables are unset, they are derived from the state directory. OAuth and MinIO retain their internal `/data` paths. FastMCP has no persistent mount; its temporary files are stored in tmpfs.
 
@@ -142,7 +142,11 @@ Before deploying the six-mount layout, finish active snapshot operations and exp
 
 Use the actual source paths reported by `docker inspect` on the old containers before they are recreated. For an upgrade that keeps the old `sandboxd-data` volume, copy its three nested directories to their new mounts first; the new mounts hide the old directories. Do not copy into the same source directory. Keep the original project name, credentials, S3 bucket and prefix unless intentionally migrating them. Do not remove the old data until the images, snapshots and OAuth connection are confirmed working. If only the local image store is lost but MinIO is intact, a promoted image can be materialized again from its saved snapshot. Locally imported images that were never backed up must be reimported.
 
-## Local snapshots (MinIO)
+## Image and snapshot persistence (MinIO)
+
+MinIO is dedicated to preserving reusable sandbox environments. It stores compressed filesystem snapshots, their manifests, and references that allow promoted base images to be materialized again when needed. A snapshot can also be restored directly without promoting it to a base image.
+
+MinIO is **not** the storage backend for running sandboxes. The sandbox engine keeps its writable layers in local storage (`SANDBOXD_DATA_MOUNT`) and its materialized base images in `SANDBOXD_IMAGES_MOUNT`. Normal file operations, command execution, and creation from an already-local base image do not require S3 transfers. MinIO is involved when saving or restoring snapshots, promoting images, or fetching a missing promoted image. It does not store running processes, RAM, OAuth state, or ordinary MCP file transfers.
 
 The stack builds the original MinIO Community server and client from official archived release binaries, verifying SHA-256 checksums for amd64 and arm64. The project is no longer maintained; the bundled server is a historical release, not a supported or security-updated distribution. Keep it private, and consider a maintained S3 implementation if your security requirements change. MinIO runs without published host ports or a public console. The daemon and the store share the isolated `snapshots` Docker network. `MINIO_DATA_MOUNT` selects persistent MinIO storage, independent of the daemon and OAuth storage.
 
