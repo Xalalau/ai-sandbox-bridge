@@ -1,6 +1,8 @@
 # sandboxd-fastmcp
 
-An alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd), with 28 tools generated from OpenAPI and 15 dedicated Python tools, for a total of 43. The sandboxd daemon remains unmodified and isolated. FastMCP replaces the original Go MCP server, Supergateway, and the aggregator. No Docker socket, sandbox volume sharing, or public file endpoints are required.
+Use ChatGPT in your web browser with a general-purpose Linux execution environment on a server **managed by you**. Install and run the command-line tools, compilers, interpreters, browsers, libraries, and development services your work requires, rather than being limited to a fixed catalog of built-in execution tools. Move workload execution, package installation, file processing, and application hosting to infrastructure you control instead of relying on OpenAI-hosted execution environments. ChatGPT still handles conversation and model inference; the sandbox executes the requested workloads, subject to your configured isolation, resource limits, network policy, and MCP client permissions.
+
+This alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd) exposes 28 tools generated from OpenAPI and 15 dedicated Python tools, for a total of 43. The sandboxd daemon remains unmodified and isolated. FastMCP replaces the original Go MCP server, Supergateway, and the aggregator. No Docker socket, sandbox volume sharing, or public file-transfer endpoints are required.
 
 ## Architecture
 
@@ -39,7 +41,10 @@ An alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd), 
                   |       sandboxd / :8070        |
                   |       Linux sandbox engine    |
                   +---------------+---------------+
-                                  |
+                                  |                   +--------------------+
+                                  +------------------>| MinIO / :9000      |
+                                  |   Private S3      | Persistent storage |
+                                  |                   +--------------------+
                     +-------------+-------------+
                     |             |             |
                +---------+   +---------+   +---------+
@@ -52,13 +57,14 @@ An alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd), 
 - No public file routes, shared sandbox volume, host shell, or Docker socket.
 - Attachment ingress validates HTTPS destinations and pins public DNS addresses.
 - Downloads are embedded MCP resources; client support must be tested.
-- App previews, if enabled, use separate capability URLs. Never use them to bypass authenticated file transfer.
+- App previews use a dedicated listener and separate capability URLs. Never use them to bypass authenticated file transfer.
+- MinIO stores filesystem snapshots in a dedicated persistent volume on an internal-only network.
 
 ## Deployment
 
 The standalone `Dockerfile` contains the `daemon` and `mcp` build targets for a local checkout. The example `docker-compose.yml` is self-contained: its inline Dockerfile clones both source repositories inside the build, using a local build context. This avoids requiring Git support in the Docker builder itself and does not require local source files. Copy the Compose file and configure the variables in [`env.additions`](env.additions) in your stack manager or shell. A physical `.env` file is **not required**; Compose may also read a local `.env` when present. Unset optional daemon variables retain the upstream defaults. The build containers must be able to reach GitHub. The example clones public repositories; private forks require a separate secure build-time authentication setup. Never include tokens in the URL or build configuration.
 
-Set the required values:
+Set the required values (including a new strong MinIO password):
 
 | Variable | Purpose |
 |---|---|
@@ -71,10 +77,14 @@ Set the required values:
 | `NPM_PROXY_IP` | Trusted reverse proxy address. Set this for your deployment; the example leaves it empty. |
 | `HTTP_HOST` / `HTTP_PORT` | Private daemon listener; use `0.0.0.0` and the configured internal port (default `8070`). The host-side REST port is bound to loopback. |
 | `MCP_MEMORY_LIMIT` | FastMCP container memory budget (default `1g`). Adjust for file sizes and concurrent requests. |
+| `MINIO_ROOT_PASSWORD` | Required secret for the private snapshot store. Use a unique random password (at least 32 characters recommended). |
+| `MINIO_ROOT_USER` | Local snapshot store identity, default `sandboxd`. |
+| `PREVIEW_BASE_URL` | Separate preview origin; defaults to `http://localhost:18081` for local access. |
+| `PREVIEW_BIND_IP` / `PREVIEW_PORT` | Published preview listener, default `127.0.0.1:18081`. Set a private reachable interface for a remote reverse proxy. |
 
 ```sh
 docker compose config --quiet
-docker compose build sandboxd sandboxd-mcp
+docker compose build minio sandboxd sandboxd-mcp
 docker compose up -d --remove-orphans
 docker compose exec sandboxd-mcp python check_mcp.py
 ```
@@ -88,6 +98,20 @@ docker compose build --no-cache sandboxd sandboxd-mcp
 ```
 
 A moving branch can introduce breaking API changes. The reviewed tool catalog remains fail-closed, and incompatible schema changes can fail the build. Refresh the tool list in your MCP client after changes.
+
+## Local snapshots (MinIO)
+
+The stack builds the original MinIO Community server and client from official archived release binaries, verifying SHA-256 checksums for amd64 and arm64. The project is no longer maintained; the bundled server is a historical release, not a supported or security-updated distribution. Keep it private, and consider a maintained S3 implementation if your security requirements change. MinIO runs without published host ports or a public console. The daemon and the store share the isolated `snapshots` Docker network. `minio-data` is a persistent named volume, separate from `sandboxd-data` and `oauth-data`.
+
+On first start, the container waits for MinIO, creates the configured bucket idempotently, and becomes healthy only after the bucket is available. The sandboxd service waits for this health check. The daemon defaults to `SNAPSHOT_ENABLED=true`, path-style S3 access at `http://minio:9000`, and one concurrent snapshot operation. Use the same Compose project name and preserve all volumes across upgrades. A saved or disconnected cloud-storage configuration in sandboxd takes precedence over environment settings; consult upstream documentation if snapshots remain disabled.
+
+The default snapshot retention is not a disk quota. Manual snapshots and promoted images can accumulate. Monitor free space, limit automatic snapshot retention via `sandbox_snapshot_policy` (for example, retain three), and remove obsolete backups using the upstream administrative interface. Do not apply a blanket S3 expiration policy that can delete manifests or archives still referenced by promoted images. Snapshots store files, not live processes or RAM.
+
+## Application previews
+
+Previews are enabled by default, using the daemon's separate port 8081, published on `127.0.0.1:18081`. The default preview origin is `http://localhost:18081`. For remote use, configure a dedicated DNS domain such as `https://preview.example.com` via `PREVIEW_BASE_URL`. Set `PREVIEW_BIND_IP` to an interface reachable by your reverse proxy and configure wildcard DNS, a wildcard TLS certificate, and an HTTPS reverse proxy for `*.preview.example.com` to that host's preview port. Preserve the original Host header and allow WebSocket upgrades. Do not route previews through the OAuth gateway or share its hostname. Capability URLs grant access to anyone holding them until revoked or expired. Do not expose the daemon's REST port.
+
+Start an HTTP service inside the sandbox, inspect `sandbox_ports`, call `sandbox_preview` with the listening port, and revoke it using the exact 48-character hexadecimal ID returned in the response (or listed by `sandbox_list_previews`). Set `PREVIEW_ENABLED=false` if you do not want previews; leave the listener bound to loopback when disabled.
 
 ## Environment-controlled tool whitelist
 
@@ -162,7 +186,7 @@ Uploads use `openai/fileParams`, HTTPS, a host allowlist, validation of every re
 
 Jobs and services use sandboxd's persistent shells. Do not daemonize job commands or append `&`; poll status until completion to free the session slot. Metadata and logs are stored inside the sandbox and survive MCP restarts, but not sandbox destruction or expiry. Jobs do not automatically extend the TTL or idle timeout. Cancellation terminates the session's process group, not processes that deliberately detach from it. The corresponding operations require `patch`, `grep`, `head`, `cut`, `tail`, and `base64` in the sandbox image. Patch application is not transactional.
 
-The OAuth gateway is the only external MCP endpoint. Internal communication requires bearer authentication; only the privileged daemon manages namespaces. The original sandboxd previews, if configured, may use capability URLs without OAuth: never use them to transfer attachments. Disable `sandbox_preview` if you do not want this exposure. Snapshots require separately configured S3-compatible storage; `sandbox_snapshot` stops the sandbox by default unless `keep_running=true`.
+The OAuth gateway is the only external MCP endpoint. Internal communication requires bearer authentication; only the privileged daemon manages namespaces. The original sandboxd previews, if configured, may use capability URLs without OAuth: never use them to transfer attachments. Disable `sandbox_preview` if you do not want this exposure. Snapshots use the bundled private S3-compatible store by default; `sandbox_snapshot` stops the sandbox by default unless `keep_running=true`.
 
 ## Validation
 

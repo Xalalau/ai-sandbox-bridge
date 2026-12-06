@@ -32,6 +32,12 @@ class WhitelistTest(unittest.TestCase):
         self.assertTrue(all(p.startswith(PREFIX+'/') for p in spec['paths']))
         self.assertNotIn('/api/v1/settings/cloud-storage',spec['paths'])
         self.assertEqual(set(spec['paths']['/api/v1/sandboxes/{sandbox_id}/previews']), {'get','post','delete'})
+        revoke = spec['paths']['/api/v1/sandboxes/{sandbox_id}/previews']['delete']
+        schema = revoke['requestBody']['content']['application/json']['schema']
+        self.assertEqual(schema['required'], ['id'])
+        self.assertEqual(schema['properties']['id']['pattern'], '^[0-9a-fA-F]{48}$')
+        self.assertEqual(schema['properties']['id']['minLength'], 48)
+        self.assertEqual(schema['properties']['id']['maxLength'], 48)
         self.assertEqual(set(spec['paths']['/api/v1/sandboxes/{sandbox_id}/files']), {'delete'})
         self.assertEqual(spec['paths']['/api/v1/sandboxes/{sandbox_id}']['get']['parameters'][0]['name'],'sandbox_id')
 
@@ -65,9 +71,13 @@ class WhitelistTest(unittest.TestCase):
     def test_http_guard(self):
         base = 'http://sandboxd:8070'
         for method, path, *_ in ROUTES:
-            r = httpx.Request(method, base+PREFIX+path.replace('{id}','sbx_123').replace('{session_id}','ses_123'))
+            kwargs = {'json': {'id': 'ab' * 24}} if method == 'DELETE' and path.endswith('/previews') else {}
+            r = httpx.Request(method, base+PREFIX+path.replace('{id}','sbx_123').replace('{session_id}','ses_123'), **kwargs)
             check_request(r, base, 'secret')
             self.assertEqual(r.headers['Authorization'],'Bearer secret')
+        for body in ({}, {'id':'short'}, {'id':'g'*48}, {'id':123}, ['ab'*24]):
+            with self.assertRaisesRegex(httpx.RequestError, '48 hexadecimal'):
+                check_request(httpx.Request('DELETE',base+'/api/v1/sandboxes/sbx_1/previews',json=body),base,'secret')
         for method, path in [('PUT','/api/v1/settings/cloud-storage'),('DELETE','/api/v1/images/alpine'),
                 ('DELETE','/api/v1/snapshots/snap_123'),('GET','/api/v1/sandboxes/sbx_1/terminal'),
                 ('GET','/api/v1/sandboxes/%2e%2e%2fsettings/cloud-storage'),('GET','/api/v1/sandboxes/a%2fb'),

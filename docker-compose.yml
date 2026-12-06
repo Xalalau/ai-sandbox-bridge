@@ -84,8 +84,17 @@ services:
       - seccomp=unconfined
       - apparmor=unconfined
 
+    depends_on:
+      minio:
+        condition: service_healthy
+
     ports:
       - "127.0.0.1:${HTTP_PORT:-8070}:${HTTP_PORT:-8070}"
+      - "${PREVIEW_BIND_IP:-127.0.0.1}:${PREVIEW_PORT:-18081}:8081"
+
+    networks:
+      - default
+      - snapshots
 
     # Read variables from the Compose project environment (or stack manager).
     # No physical .env file is required. Unset optional keys use daemon defaults.
@@ -156,21 +165,21 @@ services:
       SANDBOX_NETWORK_EGRESS_DENY:
       SANDBOX_NETWORK_IP_FORWARD:
 
-      # Snapshots and S3 credentials (optional)
-      SNAPSHOT_ENABLED:
-      SNAPSHOT_S3_BUCKET:
-      SNAPSHOT_S3_REGION:
-      SNAPSHOT_S3_ENDPOINT:
-      SNAPSHOT_S3_PREFIX:
-      SNAPSHOT_S3_PATH_STYLE:
-      SNAPSHOT_S3_ACCELERATE:
+      # Local S3-compatible snapshot storage.
+      SNAPSHOT_ENABLED: ${SNAPSHOT_ENABLED:-true}
+      SNAPSHOT_S3_BUCKET: ${SNAPSHOT_S3_BUCKET:-sandboxd}
+      SNAPSHOT_S3_REGION: ${SNAPSHOT_S3_REGION:-us-east-1}
+      SNAPSHOT_S3_ENDPOINT: ${SNAPSHOT_S3_ENDPOINT:-http://minio:9000}
+      SNAPSHOT_S3_PREFIX: ${SNAPSHOT_S3_PREFIX:-sandboxd/snapshots}
+      SNAPSHOT_S3_PATH_STYLE: ${SNAPSHOT_S3_PATH_STYLE:-true}
+      SNAPSHOT_S3_ACCELERATE: ${SNAPSHOT_S3_ACCELERATE:-false}
       SNAPSHOT_TEMP_DIR:
       SNAPSHOT_TIMEOUT:
       SNAPSHOT_MAX_BYTES:
-      SNAPSHOT_MAX_CONCURRENT:
+      SNAPSHOT_MAX_CONCURRENT: ${SNAPSHOT_MAX_CONCURRENT:-1}
       SNAPSHOT_SETTINGS_DIR:
-      AWS_ACCESS_KEY_ID:
-      AWS_SECRET_ACCESS_KEY:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-sandboxd}}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:?set a strong MinIO password}}
       AWS_SESSION_TOKEN:
       AWS_REGION:
       AWS_DEFAULT_REGION:
@@ -179,14 +188,14 @@ services:
       AWS_SHARED_CREDENTIALS_FILE:
       AWS_ROLE_ARN:
       AWS_WEB_IDENTITY_TOKEN_FILE:
-      AWS_EC2_METADATA_DISABLED:
+      AWS_EC2_METADATA_DISABLED: ${AWS_EC2_METADATA_DISABLED:-true}
 
-      # Application previews
-      PREVIEW_ENABLED:
-      PREVIEW_ADDRESS:
-      PREVIEW_BASE_URL:
-      PREVIEW_TTL:
-      PREVIEW_MAX_SESSIONS:
+      # Dedicated capability-link listener; never proxy through OAuth.
+      PREVIEW_ENABLED: ${PREVIEW_ENABLED:-true}
+      PREVIEW_ADDRESS: "0.0.0.0:8081"
+      PREVIEW_BASE_URL: ${PREVIEW_BASE_URL:-http://localhost:18081}
+      PREVIEW_TTL: ${PREVIEW_TTL:-1h}
+      PREVIEW_MAX_SESSIONS: ${PREVIEW_MAX_SESSIONS:-128}
 
       # Telemetry
       TELEMETRY_ENABLED:
@@ -199,6 +208,92 @@ services:
 
     volumes:
       - sandboxd-data:/var/lib/sandboxd
+
+  minio:
+    # The original MinIO Community binaries are archived. Build from verified
+    # official release assets instead of depending on removed registry images.
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3.22 AS download
+        RUN apk add --no-cache curl ca-certificates
+        ARG TARGETARCH
+        RUN set -eu; \
+            case "$$TARGETARCH" in \
+              amd64) server_hash=7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f; client_hash=01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891 ;; \
+              arm64) server_hash=5c83cd2cf151717ba0243f73e1c7802ff36e272b67144bdd7f1f7d684fd6f03d; client_hash=14c8c9616cfce4636add161304353244e8de383b2e2752c0e9dad01d4c27c12c ;; \
+              *) echo "Unsupported MinIO architecture: $$TARGETARCH" >&2; exit 1 ;; \
+            esac; \
+            mkdir -p /out; cd /out; \
+            curl -fLSs --retry 3 -o minio "https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-$$TARGETARCH.RELEASE.2025-09-07T16-13-09Z"; \
+            curl -fLSs --retry 3 -o mc "https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-$$TARGETARCH.RELEASE.2025-08-13T08-35-41Z"; \
+            printf '%s  minio\n%s  mc\n' "$$server_hash" "$$client_hash" | sha256sum -c -; \
+            chmod 0755 minio mc
+        FROM alpine:3.22
+        RUN apk add --no-cache ca-certificates && \
+            addgroup -S -g 10001 minio && \
+            adduser -S -D -u 10001 -G minio -h /home/minio minio && \
+            mkdir -p /data /home/minio && chown -R 10001:10001 /data /home/minio
+        COPY --from=download /out/minio /out/mc /usr/local/bin/
+        ENV HOME=/home/minio MC_CONFIG_DIR=/tmp/mc
+        USER 10001:10001
+        EXPOSE 9000
+        ENTRYPOINT ["/bin/sh", "-ec"]
+        CMD ["exec minio server /data --address :9000 --console-address 127.0.0.1:9001"]
+
+    container_name: sandboxd-minio
+    restart: unless-stopped
+    init: true
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-sandboxd}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set a strong MinIO password}
+      MINIO_BROWSER: "off"
+      MINIO_UPDATE: "off"
+      SNAPSHOT_S3_BUCKET: ${SNAPSHOT_S3_BUCKET:-sandboxd}
+      MINIO_REGION_NAME: ${SNAPSHOT_S3_REGION:-us-east-1}
+    # Start the server, create the private bucket idempotently, and supervise
+    # the server. The readiness marker is removed on every container start.
+    command:
+      - |
+        rm -f /tmp/snapshot-bucket-ready
+        minio server /data --address :9000 --console-address 127.0.0.1:9001 --anonymous &
+        pid=$$!
+        stop() { kill -TERM "$$pid" 2>/dev/null || true; wait "$$pid" || true; }
+        trap 'stop; exit 0' TERM INT
+        for i in $$(seq 1 60); do
+          if ! kill -0 "$$pid" 2>/dev/null; then
+            wait "$$pid"; exit 1
+          fi
+          if wget -q -O /dev/null http://127.0.0.1:9000/minio/health/ready &&
+             mc alias set local http://127.0.0.1:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null 2>&1 &&
+             mc mb --ignore-existing --region "$$MINIO_REGION_NAME" "local/$$SNAPSHOT_S3_BUCKET" >/dev/null &&
+             mc stat "local/$$SNAPSHOT_S3_BUCKET" >/dev/null; then
+            touch /tmp/snapshot-bucket-ready
+            echo "Snapshot bucket is ready."
+            wait "$$pid"
+            exit $$?
+          fi
+          sleep 2
+        done
+        echo "Could not initialize the snapshot bucket." >&2
+        stop
+        exit 1
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/snapshot-bucket-ready && wget -q -O /dev/null http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    networks:
+      - snapshots
+    volumes:
+      - minio-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${MINIO_MEMORY_LIMIT:-512m}
+    pids_limit: 128
 
   sandboxd-mcp:
     build:
@@ -268,6 +363,11 @@ services:
     volumes:
       - oauth-data:/data
 
+networks:
+  snapshots:
+    internal: true
+
 volumes:
   sandboxd-data:
   oauth-data:
+  minio-data:
