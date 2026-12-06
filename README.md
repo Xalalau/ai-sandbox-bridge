@@ -56,7 +56,7 @@ An alternative MCP server for [sandboxd](https://github.com/bpradana/sandboxd), 
 
 ## Deployment
 
-The `Dockerfile` contains the `daemon` and `mcp` build targets. The example `docker-compose.yml` uses this repository as a remote Git build context for both. Copy the Compose file and configure the variables in [`env.additions`](env.additions) in your stack manager or shell. A physical `.env` file is **not required**; Compose may also read a local `.env` when present. Unset optional daemon variables retain the upstream defaults. The Docker host must be able to reach GitHub. For private repositories, configure Git build authentication separately; never include tokens in the URL or build configuration.
+The standalone `Dockerfile` contains the `daemon` and `mcp` build targets for a local checkout. The example `docker-compose.yml` is self-contained: its inline Dockerfile clones both source repositories inside the build, using a local build context. This avoids requiring Git support in the Docker builder itself and does not require local source files. Copy the Compose file and configure the variables in [`env.additions`](env.additions) in your stack manager or shell. A physical `.env` file is **not required**; Compose may also read a local `.env` when present. Unset optional daemon variables retain the upstream defaults. The build containers must be able to reach GitHub. The example clones public repositories; private forks require a separate secure build-time authentication setup. Never include tokens in the URL or build configuration.
 
 Set the required values:
 
