@@ -1,7 +1,7 @@
 x-sandboxd-build: &sandboxd-build
   context: "https://github.com/Xalalau/sandboxd-fastmcp.git#${SANDBOXD_FASTMCP_REF:-main}"
   args:
-    SANDBOXD_REF: ${SANDBOXD_REF:-bbc3f8da317ac51d047d69beed30f5a20aadb174}
+    SANDBOXD_REF: ${SANDBOXD_REF:-main}
 
 services:
   sandboxd:

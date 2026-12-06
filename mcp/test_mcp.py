@@ -1,4 +1,4 @@
-"""Build-time integration tests: actual pinned OpenAPI + real FastMCP + mock REST."""
+"""Build-time integration tests: actual build-time OpenAPI + real FastMCP + mock REST."""
 import base64
 import json
 import unittest

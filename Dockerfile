@@ -2,7 +2,7 @@ FROM golang:1.26.10-bookworm AS builder
 
 WORKDIR /src
 ENV CGO_ENABLED=0
-ARG SANDBOXD_REF=bbc3f8da317ac51d047d69beed30f5a20aadb174
+ARG SANDBOXD_REF=main
 
 RUN git clone https://github.com/bpradana/sandboxd.git . \
     && git checkout "$SANDBOXD_REF"
@@ -29,7 +29,7 @@ ENV SANDBOX_STATE_DIR=/var/lib/sandboxd
 ENTRYPOINT ["/app/sandboxdctl"]
 CMD ["start"]
 
-# Convert the pinned Swagger 2.0 spec at build time, not via a public API.
+# Convert the selected revision's Swagger 2.0 spec at build time, not via a public API.
 FROM node:24-alpine AS openapi
 
 RUN npm install -g swagger2openapi@7.0.8

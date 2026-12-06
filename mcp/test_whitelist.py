@@ -77,7 +77,7 @@ class WhitelistTest(unittest.TestCase):
         with self.assertRaises(httpx.RequestError):
             check_request(httpx.Request('GET','https://example.com/api/v1/capacity'),base,'secret')
 
-    @unittest.skipUnless(Path('/app/openapi.json').exists(),'requires converted pinned Swagger (run in Docker build)')
+    @unittest.skipUnless(Path('/app/openapi.json').exists(),'requires converted upstream Swagger (run in Docker build)')
     def test_actual_spec(self):
         spec = filter_spec(json.loads(Path('/app/openapi.json').read_text()), 'http://sandboxd:8070')
         self.assertEqual({o['operationId'] for p in spec['paths'].values() for o in p.values()}, {n for _,_,n in ROUTES})

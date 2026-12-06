@@ -79,7 +79,15 @@ docker compose up -d --remove-orphans
 docker compose exec sandboxd-mcp python check_mcp.py
 ```
 
-Preserve the existing Compose project name and named volumes when migrating. Do not use `down -v`, which removes those volumes. For production, pin `SANDBOXD_FASTMCP_REF` to a tested commit SHA instead of `main`. `SANDBOXD_REF` pins the daemon and its Swagger specification to the same revision (default: `bbc3f8da317ac51d047d69beed30f5a20aadb174`). The build converts Swagger 2 to OpenAPI 3 and runs tests before deployment. Refresh the tool list in your MCP client after changes.
+Preserve the existing Compose project name and named volumes when migrating. Do not use `down -v`, which removes those volumes. Both `SANDBOXD_FASTMCP_REF` and `SANDBOXD_REF` default to `main` and can optionally be set to a branch, tag, or commit SHA. The daemon and its Swagger specification are built from the same selected upstream revision. The build converts Swagger 2 to OpenAPI 3 and runs tests before deployment.
+
+To fetch the latest upstream code rather than reuse a cached Git checkout, run:
+
+```sh
+docker compose build --no-cache sandboxd sandboxd-mcp
+```
+
+A moving branch can introduce breaking API changes. The reviewed tool catalog remains fail-closed, and incompatible schema changes can fail the build. Refresh the tool list in your MCP client after changes.
 
 ## Environment-controlled tool whitelist
 
