@@ -52,5 +52,7 @@ RUN python -m unittest -v test_transfer test_whitelist test_extras test_mcp test
 RUN mkdir -p /var/lib/sandboxd-mcp/events && chown 65532:65532 /var/lib/sandboxd-mcp/events && chmod 0700 /var/lib/sandboxd-mcp/events
 
 USER 65532:65532
+# Fail the build if the non-root runtime cannot create its SQLite event store.
+RUN python -c "import sqlite3, tempfile; d = tempfile.TemporaryDirectory(dir='/var/lib/sandboxd-mcp/events'); db = sqlite3.connect(d.name + '/probe.sqlite3'); db.execute('CREATE TABLE probe (id INTEGER)'); db.close(); d.cleanup()"
 EXPOSE 8114
 CMD ["python", "server.py"]

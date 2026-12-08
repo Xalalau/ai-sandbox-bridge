@@ -13,6 +13,13 @@ New deployments need no extra configuration. If your existing stack explicitly s
 
 If you use an absolute bind path instead of the named volume, pre-create it on the host owned by UID/GID 65532:65532 with permissions 0700. This directory contains subscription callback URLs and signing keys, tracked jobs and the pending delivery outbox; keep it private and include it only in protected backups. The MCP container remains read-only except for this volume and its existing temporary directory. Enable outbound DNS and HTTPS (TCP 443) from the MCP container; sandboxes themselves do not need egress. The public gateway still exposes only its existing authenticated MCP endpoint.
 
+An existing volume created by an older build may retain root ownership even after rebuilding the image. If startup fails with a permission error on events.sqlite3, stop the MCP service and fix ownership on the existing event data mount (do not delete it). For the default named volume, from the Compose project directory:
+
+    docker compose stop sandboxd-mcp
+    EVENTS_VOLUME=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/sandboxd-mcp/events"}}{{.Name}}{{end}}{{end}}' sandboxd-mcp)
+    test -n "$EVENTS_VOLUME" && docker volume inspect "$EVENTS_VOLUME" >/dev/null &&
+      docker run --rm --user 0:0 --mount "type=volume,src=$EVENTS_VOLUME,dst=/events" alpine:3.22 sh -c 'chown -R 65532:65532 /events && chmod 0700 /events'
+
 Rebuild/redeploy the MCP service:
 
     docker compose up -d --build sandboxd-mcp
