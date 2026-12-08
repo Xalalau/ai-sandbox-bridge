@@ -52,6 +52,22 @@ The external firewall filters traffic before the reverse proxy and OAuth gateway
 
 Optional application previews use a separate listener (host port `18081` → daemon port `8081`) and their own wildcard HTTPS domain, not the OAuth endpoint.
 
+## Multi-agent orchestration
+
+Multiple AI chats can coordinate tasks, exchange results and work in the same Linux sandbox. Use `agent_invite` to generate a join prompt for each worker.
+
+```mermaid
+flowchart TD
+    A["AI orchestrator"] <-->|Tasks and results| M["MCP Bridge"]
+    M <-->|Messages and wake-up events| B["AI worker 1"]
+    M <-->|Messages and wake-up events| C["AI worker 2"]
+    M <-->|Commands and files| S["Shared sandbox"]
+```
+
+Agents are discovered by sandbox ID and removed after two hours of inactivity or a failed webhook delivery. Automatic wake-up requires an event-compatible AI client.
+
+[Setup and agent commands](docs/events.md#multi-agent-groups)
+
 ## Deploy
 
 Requires a Linux Docker host, Docker Compose, and a reverse proxy with HTTPS. See the [sandboxd requirements](https://github.com/bpradana/sandboxd#requirements).
