@@ -1,0 +1,257 @@
+"""Agent registration, verified presence, sandbox routing and failure handling."""
+import base64
+import hmac
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+from fastmcp import Client
+
+from agents import AGENT_EVENT, AGENT_IDLE_SECONDS, AGENT_TOOLS, AgentError
+from events import EVENT, EventError, Events
+from server import create_server, read_spec
+from test_events import KEY, SECRET, NEW_SECRET, Receiver, params
+from whitelist import EXPECTED_TOOLS
+
+SID = 'sbx_test'
+OTHER = 'sbx_other'
+A = 'orchestrator'
+B = 'worker'
+C = 'other-worker'
+
+
+def subscription(agent_id, sandbox_id=SID, url=None, secret=SECRET, **extra):
+    return {'name': AGENT_EVENT, 'arguments': {'agent_id': agent_id, 'sandbox_id': sandbox_id},
+            'delivery': {'mode': 'webhook', 'url': url or f'https://{agent_id}.example.com/events',
+                         'secret': secret}, **extra}
+
+
+class AgentTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'events.sqlite3'
+        self.now = 1800000000
+        self.receiver = Receiver()
+        self.rest = AsyncMock(return_value={'state': 'running'})
+        self.events = self.new_service()
+
+    def new_service(self, owner='gateway-key'):
+        service = Events(self.path, owner, clock=lambda: self.now, sender=self.receiver)
+        service.bind(AsyncMock(), self.rest)
+        return service
+
+    @property
+    def agents(self):
+        return self.events.agents
+
+    async def asyncTearDown(self):
+        await self.events.stop()
+
+    async def connect(self, agent_id, sid=SID):
+        self.agents.register(sid, agent_id)
+        return await self.events.subscribe(subscription(agent_id, sid))
+
+    async def test_registration_requires_verified_callback(self):
+        pending = self.agents.register(SID, A)
+        self.assertEqual(pending['connection_status'], 'unverified')
+        self.assertEqual(self.agents.list(SID)['agents'], [])
+        self.assertEqual(len(self.agents.list(SID, include_unverified=True)['agents']), 1)
+        self.receiver.challenge_ok = False
+        with self.assertRaises(EventError) as exc:
+            await self.events.subscribe(subscription(A))
+        self.assertEqual(exc.exception.code, -32015)
+        self.assertEqual(self.agents.list(SID)['agents'], [])
+        self.receiver.challenge_ok = True
+        await self.events.subscribe(subscription(A))
+        connected = self.agents.heartbeat(A)
+        self.assertEqual(connected['connection_status'], 'connected')
+        self.assertIsNotNone(connected['webhook_verified_at'])
+        self.assertEqual(self.agents.list(SID)['agents'][0]['agent_id'], A)
+
+    async def test_message_delivery_and_reply(self):
+        await self.connect(A)
+        await self.connect(B)
+        await self.connect(C, OTHER)
+        self.assertEqual({x['agent_id'] for x in self.agents.list(SID)['agents']}, {A, B})
+        with self.assertRaises(AgentError):
+            self.agents.send(A, C, 'Wrong sandbox')
+        with self.assertRaises(EventError):
+            await self.events.subscribe(subscription(B, OTHER))
+        result = self.agents.send(A, B, 'private task body', 'task-1', 'request-1')
+        mid = result['message_id']
+        self.assertEqual(result['delivery_state'], 'queued')
+        duplicate = self.agents.send(A, B, 'private task body', 'task-1', 'request-1')
+        self.assertEqual(duplicate['message_id'], mid)
+        self.assertTrue(duplicate['duplicate'])
+        with self.assertRaises(AgentError):
+            self.agents.send(A, B, 'changed', 'task-1', 'request-1')
+        await self.events.step()
+        self.assertEqual(len(self.receiver.events), 1)
+        url, event, headers, body = self.receiver.events[0]
+        self.assertIn(B, url)
+        self.assertEqual(event['name'], AGENT_EVENT)
+        self.assertEqual(event['data'], {'sandbox_id': SID, 'agent_id': B, 'message_id': mid,
+                                         'from_agent': A, 'correlation_id': 'task-1'})
+        self.assertNotIn(b'private task body', body)
+        signed = hmac.digest(KEY, (headers['webhook-id'] + '.' + headers['webhook-timestamp'] + '.').encode() + body, 'sha256')
+        self.assertEqual(headers['webhook-signature'], 'v1,' + base64.b64encode(signed).decode())
+        state = self.agents.message_status(A, mid)
+        self.assertEqual(state['delivery_state'], 'webhook_delivered')
+        self.assertIsNone(state['acknowledged_at'])
+        self.assertEqual(self.agents.inbox(B, message_id=mid)['messages'][0]['message'], 'private task body')
+        self.assertEqual(self.agents.inbox(C, message_id=mid)['messages'], [])
+        reply = self.agents.send(B, A, 'done', 'task-1', 'reply-1')
+        self.agents.ack(B, [mid])
+        self.agents.ack(B, [mid])  # idempotent
+        self.assertEqual(self.agents.inbox(B)['messages'], [])
+        self.assertIsNotNone(self.agents.message_status(A, mid)['acknowledged_at'])
+        await self.events.step()
+        self.assertEqual(self.agents.inbox(A, message_id=reply['message_id'])['messages'][0]['message'], 'done')
+
+    async def test_first_delivery_failure_removes_recipient(self):
+        await self.connect(A)
+        await self.connect(B)
+        first = self.agents.send(A, B, 'one')['message_id']
+        second = self.agents.send(A, B, 'two')['message_id']
+        self.receiver.status = 503
+        await self.events.step()
+        self.assertEqual(len(self.receiver.events), 1)
+        self.assertEqual(self.agents.message_status(A, first)['delivery_state'], 'failed')
+        self.assertEqual(self.agents.message_status(A, second)['delivery_state'], 'cancelled')
+        self.assertEqual([a['agent_id'] for a in self.agents.list(SID, include_unverified=True)['agents']], [A])
+        self.assertFalse(self.agents.get(B))
+        self.assertEqual(self.events.db.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
+        with self.assertRaises(AgentError):
+            self.agents.send(A, B, 'three')
+        self.receiver.status = 200
+        await self.connect(B)
+        self.assertEqual(len(self.agents.inbox(B)['messages']), 2)
+
+    async def test_transport_error_cuts_agent(self):
+        await self.connect(A)
+        await self.connect(B)
+        mid = self.agents.send(A, B, 'test')['message_id']
+        def broken(*args):
+            raise TimeoutError()
+        self.events.sender = broken
+        await self.events.step()
+        self.assertFalse(self.agents.get(B))
+        self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'failed')
+
+    async def test_two_hour_activity_and_no_automatic_renewal(self):
+        await self.connect(A)
+        await self.connect(B)
+        self.now += AGENT_IDLE_SECONDS - 10
+        self.agents.heartbeat(A)
+        # An automatic subscription refresh and webhook delivery must not
+        # extend the recipient's activity timer.
+        await self.events.subscribe(subscription(B))
+        mid = self.agents.send(A, B, 'ping')['message_id']
+        await self.events.step()
+        self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'webhook_delivered')
+        self.now += 10
+        await self.events.step()
+        self.assertFalse(self.agents.get(B))
+        self.assertTrue(self.agents.get(A))
+        with self.assertRaises(AgentError):
+            self.agents.heartbeat(B)
+        self.agents.register(SID, B)
+        self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'unverified')
+        self.assertEqual([a['agent_id'] for a in self.agents.list(SID)['agents']], [A])
+
+    async def test_expiry_cancels_pending_and_unregister_is_idempotent(self):
+        await self.connect(A)
+        await self.connect(B)
+        self.now += AGENT_IDLE_SECONDS - 1
+        self.agents.heartbeat(A)
+        mid = self.agents.send(A, B, 'queued')['message_id']
+        self.now += 1
+        await self.events.step()
+        self.assertEqual(self.receiver.events, [])
+        self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'cancelled')
+        await self.connect(B)
+        self.assertTrue(self.agents.unregister(B)['unregistered'])
+        self.assertFalse(self.agents.unregister(B)['unregistered'])
+
+    async def test_restart_retains_agents_inbox_outbox(self):
+        await self.connect(A)
+        await self.connect(B)
+        mid = self.agents.send(A, B, 'persist')['message_id']
+        await self.events.stop()
+        self.events = self.new_service()
+        self.assertEqual(len(self.agents.list(SID)['agents']), 2)
+        await self.events.step()
+        self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'webhook_delivered')
+        self.assertEqual(self.agents.inbox(B)['messages'][0]['message'], 'persist')
+
+    async def test_replacement_cancels_old_destination_and_unsubscribe(self):
+        await self.connect(A)
+        await self.connect(B)
+        mid = self.agents.send(A, B, 'pending')['message_id']
+        replacement = subscription(B, url='https://new.example.com/callback', secret=NEW_SECRET)
+        await self.events.subscribe(replacement)
+        self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'cancelled')
+        new_mid = self.agents.send(A, B, 'new')['message_id']
+        await self.events.step()
+        self.assertEqual(self.receiver.events[-1][0], replacement['delivery']['url'])
+        self.assertEqual(self.agents.message_status(A, new_mid)['delivery_state'], 'webhook_delivered')
+        await self.events.dispatch('events/unsubscribe', replacement)
+        self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'unverified')
+        with self.assertRaises(AgentError):
+            self.agents.send(A, B, 'cannot wake')
+
+    async def test_destroyed_sandbox_cuts_group(self):
+        await self.connect(A)
+        await self.connect(B)
+        await self.connect(C, OTHER)
+        self.agents.send(A, B, 'queued')
+        self.rest.return_value = {'state': 'stopped'}
+        await self.events.step()
+        self.assertEqual(self.receiver.events, [])
+        self.assertFalse(self.agents.get(A))
+        self.assertFalse(self.agents.get(B))
+        self.assertTrue(self.agents.get(C))
+
+    async def test_legacy_job_subscription_still_works(self):
+        # Original job event continues using its own independent subscription.
+        job = 'job_' + '1' * 32
+        await self.events.subscribe(params(sid=SID))
+        await self.connect(A)
+        self.events.track({'sandbox_id': SID, 'job_id': job})
+        self.events.observe({'sandbox_id': SID, 'job_id': job, 'state': 'succeeded', 'exit_code': 0})
+        await self.events.step()
+        self.assertEqual([x[1]['name'] for x in self.receiver.events], [EVENT])
+
+
+class AgentProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_fastmcp_tools(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = Events(Path(root) / 'db.sqlite3', 'key', sender=Receiver())
+            async with httpx.AsyncClient(base_url='http://sandboxd:8070',
+                transport=httpx.MockTransport(lambda req: httpx.Response(
+                    200, json={'data': {'state': 'running'}}))) as daemon:
+                server = create_server(read_spec(), 'http://sandboxd:8070', 'rest-key',
+                                       client=daemon, enabled=EXPECTED_TOOLS, events=service)
+                async with Client(server) as client:
+                    self.assertEqual({t.name for t in await client.list_tools()}, EXPECTED_TOOLS)
+                    inv = await client.call_tool('agent_invite', {'sandbox_id': SID, 'agent_id': B})
+                    self.assertIn(SID, inv.structured_content['prompt'])
+                    self.assertIn('agent.message.received', inv.structured_content['prompt'])
+                    for aid in (A, B):
+                        reg = await client.call_tool('agent_register', {'sandbox_id': SID, 'agent_id': aid})
+                        self.assertEqual(reg.structured_content['connection_status'], 'unverified')
+                        await service.subscribe(subscription(aid))
+                    sent = await client.call_tool('agent_send', {'from_agent': A, 'to': B, 'message': 'hello'})
+                    mid = sent.structured_content['message_id']
+                    await service.step()
+                    inbox = await client.call_tool('agent_inbox', {'agent_id': B, 'message_id': mid})
+                    self.assertEqual(inbox.structured_content['messages'][0]['message'], 'hello')
+                    await client.call_tool('agent_ack', {'agent_id': B, 'message_ids': [mid]})
+                    status = await client.call_tool('agent_message_status', {'agent_id': A, 'message_id': mid})
+                    self.assertIsNotNone(status.structured_content['acknowledged_at'])
+                    listed = await client.call_tool('agent_list', {'sandbox_id': SID, 'agent_id': A})
+                    self.assertEqual(len(listed.structured_content['agents']), 2)
+                    await client.call_tool('agent_unregister', {'agent_id': B})

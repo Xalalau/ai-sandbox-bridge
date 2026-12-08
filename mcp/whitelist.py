@@ -9,6 +9,8 @@ import re
 import os
 import httpx
 
+from agents import AGENT_TOOLS
+
 # Method, exact API path, exposed tool name. Additions require deliberate review.
 ROUTES = (
     ('GET', '/capacity', 'sandbox_capacity'),
@@ -47,7 +49,7 @@ CUSTOM_TOOLS = frozenset({'sandbox_upload_file', 'sandbox_download_file',
                          'sandbox_restore', 'sandbox_start_service',
                          'sandbox_view_image', 'sandbox_upload_archive', 'sandbox_download_directory',
                          'sandbox_exec_async', 'sandbox_job_status', 'sandbox_job_logs', 'sandbox_job_cancel',
-                         'sandbox_apply_patch', 'sandbox_search_files'})
+                         'sandbox_apply_patch', 'sandbox_search_files'}) | AGENT_TOOLS
 EXPECTED_TOOLS = frozenset(n for _, _, n in ROUTES) | CUSTOM_TOOLS
 
 # Internal REST dependencies of custom tools. These do not publish tools.
@@ -76,6 +78,7 @@ CUSTOM_DEPENDENCIES = {
     'sandbox_job_cancel': {EXEC, LIST_SESSIONS, CLOSE_SESSION, READ, WRITE},
     'sandbox_apply_patch': {EXEC},
     'sandbox_search_files': {EXEC},
+    **{name: {('GET', '/sandboxes/{id}')} for name in AGENT_TOOLS},
 }
 assert set(CUSTOM_DEPENDENCIES) == CUSTOM_TOOLS
 
@@ -98,7 +101,10 @@ def enabled_tools(env=None):
     unknown = (selected | excluded) - EXPECTED_TOOLS
     if unknown:
         raise ValueError('Unknown MCP tool(s): ' + ', '.join(sorted(unknown)))
-    return frozenset(selected - excluded)
+    result = frozenset(selected - excluded)
+    if env.get('MCP_EVENTS_ENABLED', 'true').lower() == 'false':
+        result -= AGENT_TOOLS
+    return result
 
 
 def allowed_operations(enabled):

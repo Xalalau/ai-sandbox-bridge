@@ -28,7 +28,7 @@ class WhitelistTest(unittest.TestCase):
         names = {op['operationId'] for methods in spec['paths'].values() for op in methods.values()}
         self.assertEqual(names, {name for _,_,name in ROUTES})
         self.assertEqual(len(names), 28)
-        self.assertEqual(len(EXPECTED_TOOLS), 43)
+        self.assertEqual(len(EXPECTED_TOOLS), 52)
         self.assertTrue(all(p.startswith(PREFIX+'/') for p in spec['paths']))
         self.assertNotIn('/api/v1/settings/cloud-storage',spec['paths'])
         self.assertEqual(set(spec['paths']['/api/v1/sandboxes/{sandbox_id}/previews']), {'get','post','delete'})
@@ -43,6 +43,7 @@ class WhitelistTest(unittest.TestCase):
 
     def test_env_policy(self):
         self.assertEqual(enabled_tools({}), EXPECTED_TOOLS)
+        self.assertEqual(len(enabled_tools({'MCP_EVENTS_ENABLED': 'false'})), 43)
         self.assertEqual(enabled_tools({'MCP_TOOL_WHITELIST':'none'}), set())
         self.assertEqual(enabled_tools({'MCP_TOOL_WHITELIST':''}), set())
         self.assertEqual(enabled_tools({'MCP_TOOL_WHITELIST':'sandbox_capacity, sandbox_upload_file',

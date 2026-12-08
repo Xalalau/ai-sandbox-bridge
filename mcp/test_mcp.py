@@ -9,6 +9,7 @@ from fastmcp import Client
 from mcp.types import EmbeddedResource
 from server import create_server, read_spec
 from whitelist import EXPECTED_TOOLS, guarded_client
+from agents import AGENT_TOOLS
 
 
 class MCPTest(unittest.IsolatedAsyncioTestCase):
@@ -34,7 +35,7 @@ class MCPTest(unittest.IsolatedAsyncioTestCase):
                 attachment_fetch=lambda *_:blob, enabled=EXPECTED_TOOLS)
             async with Client(server) as c:
                 tools = {t.name:t for t in await c.list_tools()}
-                self.assertEqual(set(tools),EXPECTED_TOOLS)
+                self.assertEqual(set(tools), EXPECTED_TOOLS - AGENT_TOOLS)
                 self.assertEqual(tools['sandbox_upload_file'].meta['openai/fileParams'],['file'])
                 self.assertTrue(tools['sandbox_stats'].annotations.readOnlyHint)
                 self.assertTrue(tools['sandbox_destroy'].annotations.destructiveHint)

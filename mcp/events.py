@@ -26,6 +26,8 @@ from urllib.parse import urlsplit
 
 from starlette.responses import JSONResponse
 
+from agents import Agents, AgentError, AGENT_EVENT, AGENT_DEFINITION, AGENT_ID
+
 LOG = logging.getLogger(__name__)
 EVENT = 'sandbox.job.completed'
 REQUIRED_TOOLS = frozenset({'sandbox_exec_async', 'sandbox_job_status', 'sandbox_inspect'})
@@ -192,10 +194,48 @@ class Events:
                 event TEXT NOT NULL, body BLOB NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 due REAL NOT NULL, PRIMARY KEY(sub,event));
         """)
+        # Upgrade databases from the original job-only event release.
+        columns = {r['name'] for r in self.db.execute('PRAGMA table_info(subscriptions)')}
+        for name, definition in (
+                ('event_name', "TEXT NOT NULL DEFAULT 'sandbox.job.completed'"),
+                ('agent_id', "TEXT NOT NULL DEFAULT ''"),
+                ('revision', "TEXT NOT NULL DEFAULT ''"),
+                ('verified_at', 'REAL NOT NULL DEFAULT 0')):
+            if name not in columns:
+                self.db.execute(f'ALTER TABLE subscriptions ADD COLUMN {name} {definition}')
+        self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_agent_callback
+            ON subscriptions(owner,agent_id) WHERE event_name='agent.message.received'""")
+        self.db.commit()
+        self.agent_events_enabled = True
+        self.agents = Agents(self.db, self.owner, self.clock, self.emit_agent)
         # Gateway bearer rotation invalidates all old subscriptions and jobs.
         with self.db:
             self.db.execute('DELETE FROM subscriptions WHERE owner != ?', (self.owner,))
             self.db.execute('DELETE FROM jobs WHERE owner != ?', (self.owner,))
+
+    def configure_agents(self, enabled):
+        self.agent_events_enabled = enabled
+        if not enabled:
+            with self.db:
+                for row in self.db.execute('SELECT id FROM subscriptions WHERE owner=? AND event_name=?',
+                                           (self.owner, AGENT_EVENT)).fetchall():
+                    self.cancel_subscription(row['id'])
+
+    def emit_agent(self, agent_id, message_id, data, now):
+        """Called inside Agents.send's transaction; enqueue IDs, not message text."""
+        if not self.agent_events_enabled:
+            raise AgentError('Agent events are disabled by tool policy')
+        subs = self.db.execute("""SELECT id FROM subscriptions WHERE owner=? AND event_name=?
+            AND agent_id=? AND expires>?""", (self.owner, AGENT_EVENT, agent_id, now)).fetchall()
+        count = self.db.execute('SELECT count(*) FROM outbox').fetchone()[0]
+        if count + len(subs) > MAX_OUTBOX:
+            raise AgentError('Event outbox is full; retry later')
+        event_id = 'evt_' + message_id[4:]
+        body = canonical({'eventId': event_id, 'name': AGENT_EVENT, 'timestamp': timestamp(now),
+                          'data': data, 'cursor': None}).encode()
+        self.db.executemany('INSERT INTO outbox(sub,event,body,due) VALUES(?,?,?,?)',
+                            [(sub['id'], event_id, body, now) for sub in subs])
+        return len(subs)
 
     def bind(self, jobs, rest):
         self.jobs, self.rest = jobs, rest
@@ -210,27 +250,48 @@ class Events:
                 await self.task
         self.db.close()
 
+    def cancel_subscription(self, sub_id):
+        # Only queued agent message notifications are marked cancelled.
+        self.db.execute("""UPDATE agent_messages SET delivery_state='cancelled'
+            WHERE owner=? AND delivery_state='queued' AND id IN
+            (SELECT 'msg_' || substr(o.event,5) FROM outbox o JOIN subscriptions s ON s.id=o.sub
+             WHERE o.sub=? AND s.owner=? AND s.event_name=?)""", (self.owner, sub_id, self.owner, AGENT_EVENT))
+        self.db.execute('DELETE FROM subscriptions WHERE id=? AND owner=?', (sub_id, self.owner))
+
     def prune(self, now):
-        self.db.execute('DELETE FROM subscriptions WHERE expires <= ?', (now,))
+        for row in self.db.execute('SELECT id FROM subscriptions WHERE expires <= ?', (now,)).fetchall():
+            self.cancel_subscription(row['id'])
         self.db.execute('DELETE FROM jobs WHERE created <= ?', (now - MAX_TTL,))
         self.db.execute('UPDATE subscriptions SET previous=NULL WHERE rotate_until <= ?', (now,))
+        self.agents.prune(now)
 
     def identity(self, params):
-        if not isinstance(params, dict) or params.get('name') != EVENT:
-            raise invalid('Unknown event name')
+        if not isinstance(params, dict):
+            raise invalid('Invalid event arguments')
+        name = params.get('name')
         args, delivery = params.get('arguments'), params.get('delivery')
-        if not isinstance(args, dict) or set(args) - {'sandbox_id', 'job_id'}:
-            raise invalid()
-        sid, jid = args.get('sandbox_id'), args.get('job_id', '')
-        if (not isinstance(sid, str) or not re.fullmatch(ID, sid)
-                or not isinstance(jid, str) or ('job_id' in args and not re.fullmatch(JOB_ID, jid))):
-            raise invalid()
+        if name == EVENT:
+            if not isinstance(args, dict) or set(args) - {'sandbox_id', 'job_id'}:
+                raise invalid()
+            sid, jid, aid = args.get('sandbox_id'), args.get('job_id', ''), ''
+            if (not isinstance(sid, str) or not re.fullmatch(ID, sid)
+                    or not isinstance(jid, str) or ('job_id' in args and not re.fullmatch(JOB_ID, jid))):
+                raise invalid()
+        elif name == AGENT_EVENT and self.agent_events_enabled:
+            if not isinstance(args, dict) or set(args) != {'sandbox_id', 'agent_id'}:
+                raise invalid()
+            sid, jid, aid = args['sandbox_id'], '', args['agent_id']
+            if (not isinstance(sid, str) or not re.fullmatch(ID, sid)
+                    or not isinstance(aid, str) or not re.fullmatch(AGENT_ID, aid)):
+                raise invalid('Invalid agent ID')
+        else:
+            raise invalid('Unknown event name')
         if not isinstance(delivery, dict) or delivery.get('mode') != 'webhook':
             raise invalid('Only webhook delivery is supported')
         url = delivery.get('url')
         callback_parts(url)
-        sub_id = 'sub_' + hashlib.sha256(canonical([self.owner, EVENT, args, url]).encode()).hexdigest()
-        return sub_id, sid, jid, url, delivery
+        sub_id = 'sub_' + hashlib.sha256(canonical([self.owner, name, args, url]).encode()).hexdigest()
+        return sub_id, name, sid, jid, aid, url, delivery
 
     async def inspect(self, sid):
         return await asyncio.wait_for(self.rest('GET', '/sandboxes/' + sid), timeout=15)
@@ -239,10 +300,10 @@ class Events:
     def http_error(exc, code):
         return str(exc).startswith('sandboxd HTTP ' + str(code) + ':')
 
-    async def verify(self, sub_id, url, key):
+    async def verify(self, sub_id, url, key, *, force=False):
         now = self.clock()
         cache_key = (url, hashlib.sha256(key).digest())
-        if self.verified.get(cache_key, 0) > now:
+        if not force and self.verified.get(cache_key, 0) > now:
             return
         challenge = secrets.token_urlsafe(32)
         event_id = 'msg_verification_' + secrets.token_hex(16)
@@ -264,7 +325,7 @@ class Events:
         self.verified[cache_key] = now + 300
 
     async def subscribe(self, params):
-        sub_id, sid, jid, url, delivery = self.identity(params)
+        sub_id, name, sid, jid, aid, url, delivery = self.identity(params)
         key = signing_key(delivery.get('secret'))
         ttl = params.get('ttlMs')
         if ttl is not None and (type(ttl) is not int or ttl <= 0):
@@ -274,23 +335,43 @@ class Events:
         with self.db:
             self.prune(now)
         existing = self.db.execute('SELECT * FROM subscriptions WHERE id=?', (sub_id,)).fetchone()
+        generation = None
+        if name == AGENT_EVENT:
+            try:
+                agent = self.agents.require(aid, now)
+                if agent['sandbox'] != sid:
+                    raise AgentError('Agent belongs to a different sandbox')
+                generation = agent['generation']
+            except AgentError as exc:
+                raise invalid(str(exc)) from None
         try:
             sandbox = await self.inspect(sid)
             if sandbox.get('state') != 'running':
                 raise ValueError
         except Exception:
             raise EventError(-32602, 'Sandbox is unavailable or unauthorized') from None
-        if jid and not existing and not self.db.execute(
-                'SELECT 1 FROM jobs WHERE owner=? AND sandbox=? AND job=?',
-                (self.owner, sid, jid)).fetchone():
-            raise invalid('Unknown tracked job; subscribe by sandbox_id before launching it')
-        if not existing and self.db.execute('SELECT count(*) FROM subscriptions').fetchone()[0] >= MAX_SUBSCRIPTIONS:
+        if name == EVENT:
+            if jid and not existing and not self.db.execute(
+                    'SELECT 1 FROM jobs WHERE owner=? AND sandbox=? AND job=?',
+                    (self.owner, sid, jid)).fetchone():
+                raise invalid('Unknown tracked job; subscribe by sandbox_id before launching it')
+        replacing = name == AGENT_EVENT and self.agents.subscription(aid, now)
+        if not existing and not replacing and self.db.execute('SELECT count(*) FROM subscriptions').fetchone()[0] >= MAX_SUBSCRIPTIONS:
             raise EventError(-32000, 'Subscription limit reached')
-        await self.verify(sub_id, url, key)
+        await self.verify(sub_id, url, key, force=name == AGENT_EVENT)
         now = self.clock()
         expires = now + ttl
         with self.db:
             self.prune(now)
+            if name == AGENT_EVENT:
+                row = self.agents.get(aid, now)
+                if row is None or row['generation'] != generation or row['sandbox'] != sid:
+                    raise invalid('Agent registration changed during verification; register and subscribe again')
+                # An agent ID has one active callback. Replacing it revokes the
+                # old destination and its queued notifications, not its inbox.
+                for old in self.db.execute("""SELECT id FROM subscriptions WHERE owner=? AND event_name=?
+                    AND agent_id=? AND id!=?""", (self.owner, AGENT_EVENT, aid, sub_id)).fetchall():
+                    self.cancel_subscription(old['id'])
             existing = self.db.execute('SELECT * FROM subscriptions WHERE id=?', (sub_id,)).fetchone()
             if not existing and self.db.execute('SELECT count(*) FROM subscriptions').fetchone()[0] >= MAX_SUBSCRIPTIONS:
                 raise EventError(-32000, 'Subscription limit reached')
@@ -300,10 +381,15 @@ class Events:
                     previous, rotate_until = existing['secret'], now + 300
                 elif existing['rotate_until'] > now:
                     previous, rotate_until = existing['previous'], existing['rotate_until']
-            self.db.execute("""INSERT INTO subscriptions VALUES(?,?,?,?,?,?,?,?,?)
+            self.db.execute("""INSERT INTO subscriptions
+                (id,owner,sandbox,job,url,secret,previous,rotate_until,expires,event_name,agent_id,revision,verified_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, previous=excluded.previous,
-                rotate_until=excluded.rotate_until, expires=excluded.expires""",
-                (sub_id, self.owner, sid, jid, url, key, previous, rotate_until, expires))
+                rotate_until=excluded.rotate_until, expires=excluded.expires,
+                revision=excluded.revision, verified_at=excluded.verified_at""",
+                (sub_id, self.owner, sid, jid, url, key, previous, rotate_until, expires,
+                 name, aid, secrets.token_hex(16), now))
+            # Subscription refresh is host activity, not a model tool call.
         return {'id': sub_id, 'refreshBefore': timestamp(expires), 'cursor': None,
                 'truncated': params.get('cursor') is not None}
 
@@ -313,13 +399,13 @@ class Events:
         if method == 'events/list':
             if params.get('cursor') is not None:
                 raise invalid('No further event pages')
-            return {'events': [DEFINITION]}
+            return {'events': [DEFINITION] + ([AGENT_DEFINITION] if self.agent_events_enabled else [])}
         if method == 'events/subscribe':
             return await self.subscribe(params)
         if method == 'events/unsubscribe':
             sub_id, *_ = self.identity(params)
             with self.db:
-                self.db.execute('DELETE FROM subscriptions WHERE id=? AND owner=?', (sub_id, self.owner))
+                self.cancel_subscription(sub_id)
             return {}
         raise EventError(-32601, 'Unknown event method')
 
@@ -357,7 +443,7 @@ class Events:
                 if not self.db.execute('SELECT 1 FROM jobs WHERE owner=? AND sandbox=? AND job=?',
                                         (self.owner, sid, jid)).fetchone():
                     return result
-                subs = self.db.execute("""SELECT id FROM subscriptions WHERE owner=? AND sandbox=?
+                subs = self.db.execute("""SELECT id FROM subscriptions WHERE owner=? AND sandbox=? AND event_name='sandbox.job.completed'
                     AND (job='' OR job=?) AND expires>?""", (self.owner, sid, jid, now)).fetchall()
                 count = self.db.execute('SELECT count(*) FROM outbox').fetchone()[0]
                 if count + len(subs) > MAX_OUTBOX:
@@ -371,7 +457,7 @@ class Events:
 
     def revoke_sandbox(self, sid):
         with self.db:
-            self.db.execute('DELETE FROM subscriptions WHERE owner=? AND sandbox=?', (self.owner, sid))
+            self.db.execute("DELETE FROM subscriptions WHERE owner=? AND sandbox=? AND event_name='sandbox.job.completed'", (self.owner, sid))
             self.db.execute('DELETE FROM jobs WHERE owner=? AND sandbox=?', (self.owner, sid))
 
     async def check_job(self, row):
@@ -395,39 +481,82 @@ class Events:
             result = {'sandbox_id': sid, 'job_id': jid, 'state': 'interrupted'}
         self.observe(result)
 
+    def delivery_row(self, sub_id, event_id):
+        return self.db.execute("""SELECT o.*,s.secret,s.previous,s.rotate_until,s.url,s.expires,
+            s.sandbox,s.event_name,s.agent_id,s.revision FROM outbox o
+            JOIN subscriptions s ON s.id=o.sub WHERE o.sub=? AND o.event=?
+            AND s.owner=? AND s.expires>?""", (sub_id, event_id, self.owner, self.clock())).fetchone()
+
     async def deliver(self, sub_id, event_id):
-        row = self.db.execute("""SELECT o.*,s.secret,s.previous,s.rotate_until,s.url,s.expires,s.sandbox
-            FROM outbox o JOIN subscriptions s ON s.id=o.sub WHERE o.sub=? AND o.event=?
-            AND s.owner=? AND s.expires>?""", (sub_id, event_id, self.owner, self.clock())).fetchone()
+        row = self.delivery_row(sub_id, event_id)
         if not row:
             return
-        # Recheck the shared daemon principal. A vanished sandbox is expected
-        # for terminal jobs; authorization failures must stop delivery.
-        try:
-            await self.inspect(row['sandbox'])
-        except Exception as exc:
-            if self.http_error(exc, 401) or self.http_error(exc, 403):
-                self.revoke_sandbox(row['sandbox'])
+        agent_event = row['event_name'] == AGENT_EVENT
+        if agent_event:
+            with self.db:
+                self.prune(self.clock())
+            row = self.delivery_row(sub_id, event_id)
+            if not row or not self.agent_events_enabled or not self.agents.get(row['agent_id']):
                 return
-            if not self.http_error(exc, 404):
-                self.retry(row)
+            try:
+                sandbox = await self.inspect(row['sandbox'])
+                unavailable = sandbox.get('state') in ('stopped', 'failed', 'stopping')
+                if sandbox.get('state') != 'running' and not unavailable:
+                    return
+            except Exception as exc:
+                unavailable = any(self.http_error(exc, code) for code in (401, 403, 404))
+                if not unavailable:
+                    return
+            if unavailable:
+                with self.db:
+                    self.agents.remove_sandbox(row['sandbox'])
                 return
-        # Unsubscribe/refresh can occur while inspect awaits; reload before sending.
-        row = self.db.execute("""SELECT o.*,s.secret,s.previous,s.rotate_until,s.url,s.expires
-            FROM outbox o JOIN subscriptions s ON s.id=o.sub WHERE o.sub=? AND o.event=?
-            AND s.owner=? AND s.expires>?""", (sub_id, event_id, self.owner, self.clock())).fetchone()
-        if not row:
-            return
+            row = self.delivery_row(sub_id, event_id)
+            if not row or not self.agents.get(row['agent_id']):
+                return
+        else:
+            # Recheck the shared daemon principal for job events only.
+            try:
+                await self.inspect(row['sandbox'])
+            except Exception as exc:
+                if self.http_error(exc, 401) or self.http_error(exc, 403):
+                    self.revoke_sandbox(row['sandbox'])
+                    return
+                if not self.http_error(exc, 404):
+                    self.retry(row)
+                    return
+            row = self.delivery_row(sub_id, event_id)
+            if not row:
+                return
         now = self.clock()
         keys = [row['secret']]
         if row['previous'] and row['rotate_until'] > now:
             keys.append(row['previous'])
+        revision = row['revision']
         try:
             status, _ = await asyncio.to_thread(self.sender, row['url'], row['body'],
                 signed_headers(sub_id, event_id, row['body'], keys, now))
         except Exception:
             status = 503
         with self.db:
+            # Do not let a delayed response from an old subscription remove
+            # a freshly verified connection using the same ID.
+            current = self.delivery_row(sub_id, event_id)
+            if not current or current['revision'] != revision:
+                return
+            if agent_event:
+                if 200 <= status < 300:
+                    self.db.execute("UPDATE agent_messages SET delivery_state='webhook_delivered' WHERE owner=? AND id=?",
+                                    (self.owner, 'msg_' + event_id[4:]))
+                    self.db.execute('DELETE FROM outbox WHERE sub=? AND event=?', (sub_id, event_id))
+                    self.db.execute('UPDATE agents SET last_delivery=? WHERE owner=? AND id=?',
+                                    (self.clock(), self.owner, row['agent_id']))
+                else:
+                    self.db.execute("UPDATE agent_messages SET delivery_state='failed' WHERE owner=? AND id=?",
+                                    (self.owner, 'msg_' + event_id[4:]))
+                    self.agents.remove(row['agent_id'])
+                    LOG.warning('Agent removed after webhook delivery failure (HTTP %s)', status)
+                return
             if status == 410:
                 self.db.execute('DELETE FROM subscriptions WHERE id=?', (sub_id,))
             elif 200 <= status < 300 or (status not in (408, 429) and status < 500):
@@ -449,10 +578,22 @@ class Events:
         now = self.clock()
         with self.db:
             self.prune(now)
-        pending = self.db.execute('SELECT sub,event FROM outbox WHERE due<=? ORDER BY due LIMIT 16', (now,)).fetchall()
-        await asyncio.gather(*(self.deliver(r['sub'], r['event']) for r in pending))
+        pending = self.db.execute('''SELECT o.sub,o.event,s.event_name FROM outbox o
+            JOIN subscriptions s ON s.id=o.sub WHERE o.due<=? ORDER BY o.due,o.rowid LIMIT 16''', (now,)).fetchall()
+        # Serial delivery per recipient ensures a failed notification cuts the
+        # agent before more of its queued notifications are attempted.
+        async def deliver_agent_messages(rows):
+            for row in rows:
+                await self.deliver(row['sub'], row['event'])
+        agents = {}
+        for row in pending:
+            if row['event_name'] == AGENT_EVENT:
+                agents.setdefault(row['sub'], []).append(row)
+        await asyncio.gather(*(self.deliver(r['sub'], r['event']) for r in pending if r['event_name'] != AGENT_EVENT),
+                             *(deliver_agent_messages(rows) for rows in agents.values()))
         watched = self.db.execute("""SELECT j.* FROM jobs j WHERE EXISTS (
             SELECT 1 FROM subscriptions s WHERE s.owner=j.owner AND s.sandbox=j.sandbox
+            AND s.event_name='sandbox.job.completed'
             AND (s.job='' OR s.job=j.job) AND s.expires>?) ORDER BY j.checked LIMIT 16""", (now,)).fetchall()
         # Jobs.status serializes shell/session operations; don't bypass its lock.
         for row in watched:

@@ -7,10 +7,10 @@ Run commands, install packages, compile code, automate browsers, transfer files,
 ## What you get
 
 - [Sandboxd](https://github.com/bpradana/sandboxd): disposable Linux sandboxes with CPU, RAM, disk, and network limits.
-- [FastMCP](https://github.com/jlowin/fastmcp): 43 reviewed tools for execution, files, jobs, services, previews, and snapshots.
+- [FastMCP](https://github.com/jlowin/fastmcp): 52 reviewed tools for execution, files, jobs, services, previews, and snapshots.
 - OAuth gateway: authenticated access over HTTPS.
 - MinIO: private storage for snapshots and reusable image backups, **not** running sandbox disks.
-- [MCP Events](docs/events.md): wake a compatible ChatGPT Work chat or dot when an asynchronous sandbox job finishes.
+- [MCP Events](docs/events.md): wake a compatible ChatGPT Work chat or dot when a sandbox job finishes or an agent message arrives.
 
 ## Architecture
 
@@ -21,7 +21,7 @@ flowchart TD
 
     subgraph Stack["AI Sandbox Bridge — Docker Compose"]
         Gateway["OAuth gateway<br/>Host :8112 → container :8080<br/>Authentication"]
-        MCP["FastMCP<br/>Private :8114<br/>28 API tools + 15 custom tools"]
+        MCP["FastMCP<br/>Private :8114<br/>28 API tools + 24 custom tools"]
         Daemon["Sandboxd<br/>Private REST :8070<br/>Isolation and resource limits"]
         MinIO[("MinIO :9000<br/>Snapshots and image backups")]
         OAuthData[("OAuth state")]

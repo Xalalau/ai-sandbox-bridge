@@ -70,7 +70,7 @@ MCP_TOOL_WHITELIST=all
 MCP_TOOL_BLACKLIST=
 ```
 
-`all` means the 43 reviewed tools, never the entire daemon API. `none` or an empty value disables all tools. Use comma-separated names to select a subset. The blacklist is applied last. Unknown names cause startup to fail. For example:
+`all` means the 52 reviewed tools, never the entire daemon API. `none` or an empty value disables all tools. Use comma-separated names to select a subset. The blacklist is applied last. Unknown names cause startup to fail. For example:
 
 ```dotenv
 MCP_TOOL_WHITELIST=all
@@ -92,7 +92,7 @@ Alternatively, set `MCP_TOOL_WHITELIST=sandbox_create,sandbox_exec,sandbox_uploa
 - Images: `sandbox_list_images`, `sandbox_promote_image`.
 - Networking and previews: `sandbox_ports`, `sandbox_preview`, `sandbox_list_previews`, `sandbox_revoke_preview`.
 
-### Dedicated tools (15)
+### Dedicated tools (24)
 
 | Tool | Purpose |
 |---|---|
@@ -111,6 +111,17 @@ Alternatively, set `MCP_TOOL_WHITELIST=sandbox_create,sandbox_exec,sandbox_uploa
 | `sandbox_job_cancel` | Close a job's session while preserving logs |
 | `sandbox_apply_patch` | Validate or apply a unified diff inside the sandbox |
 | `sandbox_search_files` | Perform bounded literal or regular-expression searches inside the sandbox |
+| `agent_register` | Register a logical chat identity for a sandbox |
+| `agent_invite` | Generate a copy-paste bootstrap prompt for a new chat |
+| `agent_list` | Discover verified, active agents in a sandbox |
+| `agent_send` | Store a message and queue a notification for a connected agent |
+| `agent_inbox` | Retrieve messages without consuming them |
+| `agent_ack` | Acknowledge processed messages |
+| `agent_heartbeat` | Record identified activity and inspect presence |
+| `agent_unregister` | Remove an agent and revoke its subscriptions |
+| `agent_message_status` | Inspect notification delivery and recipient acknowledgment |
+
+See [MCP Events and multi-agent groups](events.md) for the two-hour inactivity limit, callback verification and client requirements. Disabling events hides the nine agent tools.
 
 There is no `sandbox_screenshot` tool. Global administrative operations (S3 credentials, image and snapshot deletion), SSE execution, and WebSocket terminals are not exposed. `sandbox_create` respects daemon defaults, including TTL. OpenAPI-generated tool parameters are not necessarily identical to those of the original Go MCP server.
 
@@ -140,4 +151,4 @@ The OAuth gateway is the only external MCP endpoint. Internal communication requ
 
 ## Validation
 
-`python -m unittest -v test_transfer test_whitelist test_extras test_mcp` runs during the build. The integration tests use the converted specification and FastMCP with a simulated REST backend; they do not replace tests against the real daemon or ChatGPT. `check_mcp.py` verifies bearer authentication, the exact set of enabled tools, and read-only daemon operations.
+`python -m unittest -v test_transfer test_whitelist test_extras test_mcp test_events test_agents` runs during the build. The integration tests use the converted specification and FastMCP with a simulated REST backend; they do not replace tests against the real daemon or ChatGPT. `check_mcp.py` verifies bearer authentication, the exact set of enabled tools, and read-only daemon operations.

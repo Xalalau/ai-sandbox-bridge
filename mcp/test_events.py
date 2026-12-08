@@ -330,7 +330,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             value = init.json()
                         self.assertEqual(value['result']['capabilities']['events'], {})
                         catalog = (await rpc('events/list')).json()['result']['events']
-                        self.assertEqual(catalog[0]['name'], EVENT)
+                        self.assertEqual({item['name'] for item in catalog}, {EVENT, 'agent.message.received'})
                         sub = (await rpc('events/subscribe', params())).json()['result']
                         self.assertTrue(sub['id'].startswith('sub_'))
                         self.assertEqual((await rpc('events/unsubscribe', params())).json()['result'], {})
