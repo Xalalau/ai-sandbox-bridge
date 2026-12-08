@@ -23,6 +23,7 @@ from transfer import SandboxFiles, TransferError, env_limit, fetch_attachment, r
 from whitelist import (DESTRUCTIVE, ROUTES, READ, WRITE, enabled_tools,
                        allowed_operations, filter_spec, guarded_client, selective_tool)
 from extra_tools import OpenAIFile, register_extra_tools
+from events import Events, EventsMiddleware, REQUIRED_TOOLS, advertise
 
 
 def valid_id(value):
@@ -37,8 +38,10 @@ def safe_mode(mode):
     return mode
 
 
-def create_server(spec, base, daemon_key, *, client=None, files=None, attachment_fetch=fetch_attachment, enabled=None):
+def create_server(spec, base, daemon_key, *, client=None, files=None, attachment_fetch=fetch_attachment, enabled=None, events=None):
     enabled = enabled_tools() if enabled is None else frozenset(enabled)
+    if events is not None and not REQUIRED_TOOLS <= enabled:
+        raise ValueError("MCP Events requires sandbox_exec_async, sandbox_job_status and sandbox_inspect")
     operations = allowed_operations(enabled)
     upload_limit = env_limit('FILE_UPLOAD_MAX_BYTES', 10 * 1024 * 1024)
     download_limit = env_limit('FILE_DOWNLOAD_MAX_BYTES', 8 * 1024 * 1024)
@@ -48,9 +51,13 @@ def create_server(spec, base, daemon_key, *, client=None, files=None, attachment
 
     @asynccontextmanager
     async def lifespan(_server):
+        if events is not None:
+            events.start()
         try:
             yield {}
         finally:
+            if events is not None:
+                await events.stop()
             if client is None:
                 await http.aclose()
 
@@ -79,6 +86,9 @@ def create_server(spec, base, daemon_key, *, client=None, files=None, attachment
         'sandbox_job_logs': 'Read job logs using next_offset. ',
     }
     instructions += ''.join(hint for name, hint in hints.items() if name in enabled)
+    if events is not None:
+        instructions += ('MCP Events: subscribe to sandbox.job.completed by sandbox_id before launching '
+                         'async jobs to receive terminal-state webhooks; job_id is an optional filter. ')
     settings = dict(name='sandboxd', on_duplicate_tools='error', lifespan=lifespan,
                     mask_error_details=True, instructions=instructions)
     if any(name in enabled for _, _, name in ROUTES):
@@ -194,7 +204,9 @@ def create_server(spec, base, daemon_key, *, client=None, files=None, attachment
             raise
         return {'sandbox_id': sid, 'session_id': session_id, 'pid': str(out.get('stdout', '')).strip(),
             'log_path': log_path, 'note': 'Launch submitted; inspect logs and sandbox_ports to confirm it is running.'}
-    register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limit, download_limit)
+    register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limit, download_limit, events=events)
+    if events is not None:
+        advertise(mcp)
     return mcp
 
 
@@ -223,8 +235,25 @@ def create_app():
     daemon_key = os.environ['SANDBOXD_API_KEY'].split(',')[0].strip()
     if not key or not daemon_key:
         raise RuntimeError('Both internal bearer credentials are required')
-    mcp = create_server(read_spec(), os.getenv('SANDBOXD_URL', 'http://sandboxd:8070'), daemon_key)
+    enabled = enabled_tools()
+    events_flag = os.getenv('MCP_EVENTS_ENABLED', 'false').lower()
+    if events_flag not in ('true', 'false'):
+        raise ValueError('MCP_EVENTS_ENABLED must be true or false')
+    events = None
+    if events_flag == 'true':
+        if not REQUIRED_TOOLS <= enabled:
+            raise ValueError('MCP Events requires sandbox_exec_async, sandbox_job_status and sandbox_inspect')
+        events = Events(os.getenv('MCP_EVENTS_DB', '/var/lib/sandboxd-mcp/events/events.sqlite3'), key)
+    mcp = create_server(read_spec(), os.getenv('SANDBOXD_URL', 'http://sandboxd:8070'), daemon_key,
+                        enabled=enabled, events=events)
+    return create_http_app(mcp, key, events)
+
+
+def create_http_app(mcp, key, events=None):
     app = mcp.http_app(path='/', stateless_http=True)
+    if events is not None:
+        app.add_middleware(EventsMiddleware, service=events)
+    # Starlette's last-added middleware is outermost: authenticate event RPCs too.
     app.add_middleware(RequireGatewayBearer, token=key)
     return app
 

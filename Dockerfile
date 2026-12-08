@@ -47,7 +47,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends patch && rm -rf
 COPY --from=openapi /tmp/openapi.json /app/openapi.json
 COPY mcp/ /app/
 # Fail the build if schemas, whitelist, binary transfer or MCP tests fail.
-RUN python -m unittest -v test_transfer test_whitelist test_extras test_mcp
+RUN python -m unittest -v test_transfer test_whitelist test_extras test_mcp test_events
+
+RUN mkdir -p /var/lib/sandboxd-mcp/events && chown 65532:65532 /var/lib/sandboxd-mcp/events && chmod 0700 /var/lib/sandboxd-mcp/events
 
 USER 65532:65532
 EXPOSE 8114

@@ -316,6 +316,7 @@ services:
       MCP_API_KEY: ${MCP_API_KEY:?required}
       MCP_TOOL_WHITELIST: ${MCP_TOOL_WHITELIST-all}
       MCP_TOOL_BLACKLIST: ${MCP_TOOL_BLACKLIST-}
+      MCP_EVENTS_ENABLED: ${MCP_EVENTS_ENABLED:-false}
       FILE_ARCHIVE_MAX_EXPANDED_BYTES: ${FILE_ARCHIVE_MAX_EXPANDED_BYTES:-67108864}
       FILE_ARCHIVE_MAX_ENTRIES: ${FILE_ARCHIVE_MAX_ENTRIES:-2048}
       FILE_IMAGE_MAX_BYTES: ${FILE_IMAGE_MAX_BYTES:-4194304}
@@ -325,6 +326,9 @@ services:
 
     expose:
       - "8114"
+
+    volumes:
+      - "${MCP_EVENTS_DATA_MOUNT:-mcp-events-data}:/var/lib/sandboxd-mcp/events"
 
     read_only: true
     tmpfs:
@@ -378,4 +382,5 @@ volumes:
   sandboxd-snapshot-tmp:
   sandboxd-snapshot-settings:
   oauth-data:
+  mcp-events-data:
   minio-data:

@@ -32,12 +32,14 @@ def embedded_export(data, name, mime, **metadata):
             'embedded':True,'delivery_mode':'embedded_resource', **metadata})
 
 
-def register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limit, download_limit):
+def register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limit, download_limit, *, events=None):
     limits = ArchiveLimits(
         expanded=env_limit('FILE_ARCHIVE_MAX_EXPANDED_BYTES', 64*1024*1024),
         entries=env_limit('FILE_ARCHIVE_MAX_ENTRIES', 2048))
     image_limit = min(download_limit, env_limit('FILE_IMAGE_MAX_BYTES', 4*1024*1024))
     jobs = Jobs(rest, files)
+    if events is not None:
+        events.bind(jobs, rest)
     # Avoid several concurrent large ZIP/image operations exhausting MCP RAM.
     heavy = asyncio.Lock()
 
@@ -78,9 +80,10 @@ def register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limi
 
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
     async def sandbox_exec_async(sandbox_id: str, command: str, cwd: str | None = None) -> dict:
-        """Launch a foreground-style command asynchronously in a dedicated persistent shell session. Do not append & or daemonize the command. Returns job_id immediately after launch. Poll sandbox_job_status to obtain the exit code and release its session slot; sandbox_job_logs reads logs. Sandbox TTL/idle limits still apply."""
+        """Launch a foreground-style command asynchronously in a dedicated persistent shell session. Do not append & or daemonize the command. Returns job_id immediately after launch. Poll sandbox_job_status to obtain the exit code and release its session slot, or subscribe to sandbox.job.completed before launch if MCP Events is enabled; sandbox_job_logs reads logs. Sandbox TTL/idle limits still apply."""
         try:
-            return await jobs.start(sandbox_id, command, cwd)
+            result = await jobs.start(sandbox_id, command, cwd)
+            return events.track(result) if events is not None else result
         except TransferError as exc:
             raise ToolError(str(exc)) from None
 
@@ -88,7 +91,8 @@ def register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limi
     async def sandbox_job_status(sandbox_id: str, job_id: str) -> dict:
         """Get job state and exit code when available. Reaps the job's dedicated shell session after completion, failure or interruption. Logs remain until sandbox destruction; status requires the sandbox to be running."""
         try:
-            return await jobs.status(sandbox_id, job_id)
+            result = await jobs.status(sandbox_id, job_id)
+            return events.observe(result) if events is not None else result
         except TransferError as exc:
             raise ToolError(str(exc)) from None
 
@@ -104,7 +108,8 @@ def register_extra_tools(tool, rest, files, attachment_fetch, hosts, upload_limi
     async def sandbox_job_cancel(sandbox_id: str, job_id: str) -> dict:
         """Cancel a job by closing its dedicated sandbox shell session/process group. Preserves completed exit status if it already finished. Does not destroy the sandbox. Commands must not detach from the session; inspect separately detached services if needed."""
         try:
-            return await jobs.cancel(sandbox_id, job_id)
+            result = await jobs.cancel(sandbox_id, job_id)
+            return events.observe(result) if events is not None else result
         except TransferError as exc:
             raise ToolError(str(exc)) from None
 
