@@ -10,7 +10,7 @@ Run commands, install packages, compile code, automate browsers, transfer files,
 - [FastMCP](https://github.com/jlowin/fastmcp): 43 reviewed tools for execution, files, jobs, services, previews, and snapshots.
 - OAuth gateway: authenticated access over HTTPS.
 - MinIO: private storage for snapshots and reusable image backups, **not** running sandbox disks.
-- Optional [MCP Events](docs/events.md): wake a compatible ChatGPT Work chat or dot when an asynchronous sandbox job finishes.
+- [MCP Events](docs/events.md): wake a compatible ChatGPT Work chat or dot when an asynchronous sandbox job finishes.
 
 ## Architecture
 

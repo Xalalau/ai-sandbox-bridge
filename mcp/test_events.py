@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import hmac
+import os
 import json
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ import httpx
 from events import (EVENT, Events, EventError, MAX_ATTEMPTS, callback_parts,
                     public_addresses, signed_headers, signing_key)
 from extras import Jobs
-from server import create_http_app, create_server, read_spec
+from server import create_app, create_http_app, create_server, read_spec
 from test_extras import FakeREST
 from whitelist import EXPECTED_TOOLS
 
@@ -77,6 +78,29 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
     def terminal(self, sid=SID, jid=JID, code=0):
         return self.events.observe({'sandbox_id': sid, 'job_id': jid,
                                     'state': 'succeeded' if code == 0 else 'failed', 'exit_code': code})
+
+    async def test_two_clients_receive_independent_events(self):
+        second_url = 'https://second.example.com/events'
+        first = await self.events.subscribe(params())
+        second = await self.events.subscribe(params(url=second_url, secret=NEW_SECRET))
+        self.assertNotEqual(first['id'], second['id'])
+        self.track()
+        self.terminal()
+        await self.events.step()
+        by_url = {m[0]: m for m in self.receiver.events}
+        self.assertEqual(set(by_url), {URL, second_url})
+        self.assertEqual(by_url[URL][1]['eventId'], by_url[second_url][1]['eventId'])
+        for url, secret in ((URL, KEY), (second_url, NEW_KEY)):
+            _, event, headers, body = by_url[url]
+            expected = hmac.digest(secret, (headers['webhook-id'] + '.' +
+                        headers['webhook-timestamp'] + '.').encode() + body, 'sha256')
+            self.assertEqual(headers['webhook-signature'], 'v1,' + base64.b64encode(expected).decode())
+        await self.events.dispatch('events/unsubscribe', params())
+        self.track(jid='job_' + '2' * 32)
+        self.terminal(jid='job_' + '2' * 32)
+        await self.events.step()
+        self.assertEqual(len(self.receiver.events), 3)
+        self.assertEqual(self.receiver.events[-1][0], second_url)
 
     async def test_subscription_filter_and_durable_delivery(self):
         self.track()
@@ -256,6 +280,27 @@ class CallbackSecurityTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_on_and_explicit_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            for override, expected in (({}, True), ({'MCP_EVENTS_ENABLED': 'false'}, False)):
+                with patch.dict(os.environ, {'MCP_API_KEY': 'key', 'SANDBOXD_API_KEY': 'daemon-key',
+                        'MCP_EVENTS_DB': str(Path(root) / 'events.sqlite3'), **override}, clear=True):
+                    app = create_app()
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                                 base_url='http://localhost') as client:
+                        response = await client.post('/', json={'jsonrpc': '2.0', 'id': 1,
+                            'method': 'initialize', 'params': {'protocolVersion': '2025-03-26',
+                            'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'}}},
+                            headers={'Authorization': 'Bearer key', 'Accept': 'application/json, text/event-stream'})
+                        self.assertEqual(response.status_code, 200)
+                        if 'text/event-stream' in response.headers['content-type']:
+                            value = json.loads(next(line[6:] for line in response.text.splitlines()
+                                                    if line.startswith('data: ')))
+                        else:
+                            value = response.json()
+                        self.assertEqual('events' in value['result']['capabilities'], expected)
+
     async def test_http_discovery_auth_and_rpc(self):
         with tempfile.TemporaryDirectory() as root:
             service = Events(Path(root) / 'events.sqlite3', 'key', sender=Receiver())

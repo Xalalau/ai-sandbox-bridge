@@ -1,12 +1,12 @@
 # MCP Events: wake an orchestrator when jobs finish
 
-The bridge can optionally implement the [OpenAI MCP Events webhook protocol](https://developers.openai.com/plugins/build/mcp-events). This lets a compatible ChatGPT Work chat or dot subscribe to a sandbox and receive a new event-triggered run after a job terminates, without the agent polling the sandbox. It does not resume an arbitrary ordinary chat, and a webhook acknowledgment is not proof that the model has responded.
+The bridge implements the [OpenAI MCP Events webhook protocol](https://developers.openai.com/plugins/build/mcp-events). This lets a compatible ChatGPT Work chat or dot subscribe to a sandbox and receive a new event-triggered run after a job terminates, without the agent polling the sandbox. It does not resume an arbitrary ordinary chat, and a webhook acknowledgment is not proof that the model has responded.
 
 ## Enable
 
-This feature is **off by default**. The supplied OAuth gateway uses a shared password and an internal bearer, not distinct user identities at the bridge. Enable only for a single trusted operator/account. Do not use this configuration as a multi-tenant service.
+This feature is **on by default** for the intended single-user deployment. The supplied OAuth gateway uses a shared password and an internal bearer, not distinct user identities at the bridge. Use only for a single trusted operator/account; do not use this configuration as a multi-tenant service. Set MCP_EVENTS_ENABLED=false to disable it.
 
-Set the following in your stack environment:
+New deployments need no extra configuration. If your existing stack explicitly sets MCP_EVENTS_ENABLED=false, remove that override or update it:
 
     MCP_EVENTS_ENABLED=true
     MCP_EVENTS_DATA_MOUNT=mcp-events-data
@@ -17,7 +17,7 @@ Rebuild/redeploy the MCP service:
 
     docker compose up -d --build sandboxd-mcp
 
-The feature requires sandbox_exec_async, sandbox_job_status and sandbox_inspect to remain enabled in the tool whitelist. A misconfigured event-enabled deployment fails startup rather than silently bypassing policy.
+The feature requires sandbox_exec_async, sandbox_job_status and sandbox_inspect to remain enabled in the tool whitelist. A misconfigured event-enabled deployment fails startup rather than silently bypassing policy. If you intentionally disable any of these tools, also set MCP_EVENTS_ENABLED=false.
 
 ## Test in ChatGPT
 
@@ -41,6 +41,12 @@ The deployed OAuth gateway and any reverse proxy must forward events/list, event
 - The timestamp records when the bridge first observes the terminal state, not a precise process exit timestamp.
 
 The server supplies its event capability in initialize (Streamable HTTP, unchanged stateless transport). It handles the three extension RPC methods at the same bearer-protected endpoint. Callbacks use HTTPS on port 443, signed challenge verification, Standard Webhooks HMAC-SHA256, fresh signing timestamps and stable event IDs across retries. DNS is resolved and validated on each connection, TLS is verified against the original hostname, and redirects and nonpublic addresses are refused. Signing secrets are never passed to sandboxes.
+
+## Multiple AI clients
+
+Several AI clients belonging to the same trusted operator can subscribe to the same sandbox, or to different jobs. Each must establish its own subscription and supply its own HTTPS callback URL and signing secret. Matching terminal events are delivered independently to each callback; stopping one subscription does not stop the others.
+
+A second compatible ChatGPT Work chat or dot can monitor the same sandbox and react independently. Other MCP hosts must implement the draft event methods, signed challenge verification, signature validation and a webhook-triggered agent runtime. Connecting an ordinary tool-only MCP client is not enough. There is no direct agent-to-agent message or remote activation method here: the only event currently exposed is sandbox.job.completed. Both agents must have the user's authorization and access to the bridge.
 
 ## Operational semantics
 

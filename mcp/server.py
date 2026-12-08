@@ -236,7 +236,7 @@ def create_app():
     if not key or not daemon_key:
         raise RuntimeError('Both internal bearer credentials are required')
     enabled = enabled_tools()
-    events_flag = os.getenv('MCP_EVENTS_ENABLED', 'false').lower()
+    events_flag = os.getenv('MCP_EVENTS_ENABLED', 'true').lower()
     if events_flag not in ('true', 'false'):
         raise ValueError('MCP_EVENTS_ENABLED must be true or false')
     events = None

@@ -1,4 +1,4 @@
-"""Opt-in MCP Events for the single authenticated bridge principal.
+"""MCP Events for the single authenticated bridge principal.
 
 The bridge watches jobs, not the ChatGPT client. SQLite retains subscriptions,
 tracked jobs and the delivery outbox across restarts. Workers never receive
