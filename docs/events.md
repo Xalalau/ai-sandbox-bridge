@@ -51,7 +51,7 @@ The server supplies its event capability in initialize (Streamable HTTP, unchang
 
 ## Multi-agent groups
 
-A group is identified by a running sandbox_id. Multiple chats can share its Linux environment and exchange messages without using a shell job as a signaling mechanism. Agent IDs must be unique within the bridge account and cannot move to another sandbox while registered.
+A group is identified by a running sandbox_id. Multiple chats can share its Linux environment and exchange messages without using a shell job as a signaling mechanism. Agent IDs must be unique within the bridge account. A registration in another sandbox prevents reuse unless the daemon confirms that the previous sandbox is missing (HTTP 404), stopped or failed. In that case, registering the ID in a running sandbox revokes the old listener and cancels its queued notifications. During this registration check, authorization errors, timeouts, other HTTP errors and nonterminal states do not release the ID. Historical messages remain associated with their original sandbox; they are not transferred to the new inbox.
 
 1. Create a sandbox and copy its sandbox_id. Register a unique orchestrator ID with `agent_register`.
 2. Use `agent_invite(sandbox_id, agent_id)` to generate the updated join prompt for each separate chat (same connected plugin).

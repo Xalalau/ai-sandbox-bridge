@@ -27,6 +27,8 @@ MAX_DESCRIPTION_BYTES = 1024
 MAX_REFERENCE_BYTES = 128
 MESSAGE_TTL = 7 * 86400
 AGENT_IDLE_SECONDS = 7200
+AGENT_CONFLICT = 'Agent ID is already registered in another sandbox; choose a unique ID'
+REGISTRATION_CHANGED = 'Registration changed during sandbox inspection; retry with your own ID'
 WAIT_SECONDS = 240
 WAIT_LIMIT = 4
 INBOX_BYTES = 64 * 1024
@@ -199,7 +201,7 @@ class Agents:
         for row in expired:
             self.remove(row['id'])
 
-    def register(self, sandbox_id, agent_id, description=None, receive_mode=None):
+    def register(self, sandbox_id, agent_id, description=None, receive_mode=None, *, orphan=None):
         check_sandbox(sandbox_id)
         check_id(agent_id)
         if description is not None:
@@ -210,8 +212,15 @@ class Agents:
             raise AgentError('Long polling is disabled by tool policy')
         now = self.clock()
         with self.db:
-            self.prune(now)
             row = self.get(agent_id, now)
+            if orphan is not None:
+                # The daemon inspection took place outside the transaction.
+                # Never revoke a different registration using its stale result.
+                if row is None or (row['sandbox'], row['generation']) != orphan or row['sandbox'] == sandbox_id:
+                    raise AgentError(REGISTRATION_CHANGED)
+                self.remove(agent_id)
+                row = None
+            self.prune(now)
             if row is None:
                 if self.db.execute('SELECT count(*) FROM agents WHERE owner=?',
                                    (self.owner,)).fetchone()[0] >= MAX_AGENTS:
@@ -223,7 +232,7 @@ class Agents:
                      now + AGENT_IDLE_SECONDS, uuid.uuid4().hex))
             else:
                 if row['sandbox'] != sandbox_id:
-                    raise AgentError('Agent ID is already registered in another sandbox; choose a unique ID')
+                    raise AgentError(AGENT_CONFLICT)
                 self.touch(agent_id, now)
                 if description is not None:
                     self.db.execute('UPDATE agents SET description=? WHERE owner=? AND id=?',
@@ -516,34 +525,52 @@ class Agents:
 
 
 def register_agent_tools(tool, agents, inspect):
-    async def running_sandbox(sid):
+    async def running_sandbox(sid, *, cleanup=True):
         try:
             check_sandbox(sid)
             state = (await inspect(sid)).get('state')
             if state != 'running':
-                if state in ('stopped', 'failed', 'stopping'):
+                if cleanup and state in ('stopped', 'failed', 'stopping'):
                     with agents.db:
                         agents.remove_sandbox(sid)
                 raise AgentError('Sandbox is not running')
         except Exception as exc:
-            if isinstance(sid, str) and any(str(exc).startswith('sandboxd HTTP ' + str(code) + ':')
+            if cleanup and isinstance(sid, str) and any(str(exc).startswith('sandboxd HTTP ' + str(code) + ':')
                                             for code in (401, 403, 404)):
                 with agents.db:
                     agents.remove_sandbox(sid)
             raise ToolError('Sandbox unavailable or unauthorized') from None
 
-    def call(method, *args):
+    def call(method, *args, **kwargs):
         try:
-            return method(*args)
+            return method(*args, **kwargs)
         except AgentError as exc:
             raise ToolError(str(exc)) from None
 
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     async def agent_register(sandbox_id: str, agent_id: str, description: str | None = None,
                              receive_mode: Literal['poll', 'events'] | None = None) -> dict:
-        """Register or refresh your own logical agent ID. Use a unique lowercase ID per chat. Expires after 2 hours without identified agent calls. Prefer subscribing to agent.message.received. If events are unavailable, explicitly set receive_mode='poll' before sending tasks or replies so peers can queue messages even before your first agent_wait. Switching to poll cancels webhook notifications but preserves the inbox. Set receive_mode='events' to leave polling mode and subscribe again. Omit receive_mode to preserve the current mode. Shared trusted account, not per-agent authentication."""
-        await running_sandbox(sandbox_id)
-        return call(agents.register, sandbox_id, agent_id, description, receive_mode)
+        """Register or refresh your own logical agent ID. A conflicting ID can be reclaimed only after the daemon confirms its previous sandbox is missing or terminal. Use a unique lowercase ID per chat. Expires after 2 hours without identified agent calls. Prefer subscribing to agent.message.received. If events are unavailable, explicitly set receive_mode='poll' before sending tasks or replies so peers can queue messages even before your first agent_wait. Switching to poll cancels webhook notifications but preserves the inbox. Set receive_mode='events' to leave polling mode and subscribe again. Omit receive_mode to preserve the current mode. Shared trusted account, not per-agent authentication."""
+        # Registration checks are non-destructive: an authorization or
+        # transport failure is not evidence that an old sandbox disappeared.
+        await running_sandbox(sandbox_id, cleanup=False)
+        call(check_id, agent_id)
+        row = agents.get(agent_id)
+        orphan = None
+        if row is not None and row['sandbox'] != sandbox_id:
+            previous = (row['sandbox'], row['generation'])
+            try:
+                gone = (await inspect(previous[0])).get('state') in ('stopped', 'failed')
+            except Exception as exc:
+                # The internal REST adapter reports HTTP status with this
+                # exact prefix. All other failures leave the ID reserved.
+                gone = str(exc).startswith('sandboxd HTTP 404:')
+            if not gone:
+                raise ToolError(AGENT_CONFLICT)
+            # The new sandbox must still be running after the old inspection.
+            await running_sandbox(sandbox_id, cleanup=False)
+            orphan = previous
+        return call(agents.register, sandbox_id, agent_id, description, receive_mode, orphan=orphan)
 
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     async def agent_heartbeat(agent_id: str) -> dict:
@@ -567,6 +594,9 @@ def register_agent_tools(tool, agents, inspect):
         """Send a durable message (max 16 KiB UTF-8) to a registered agent with a verified webhook or opted-in polling, for user-authorized work only. A pending agent_wait returns immediately; busy/idle polling recipients retain messages for their next inbox/wait. Webhook mode sends agent.message.received; failed delivery removes that recipient. Queuing does not prove the model is awake. Use stable request_id for safe retries and correlation_id for task/reply matching."""
         sender = call(agents.require, from_agent)
         await running_sandbox(sender['sandbox'])
+        current = call(agents.require, from_agent)
+        if (current['sandbox'], current['generation']) != (sender['sandbox'], sender['generation']):
+            raise ToolError(REGISTRATION_CHANGED)
         return call(agents.send, from_agent, to, message, correlation_id, request_id)
 
     @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
@@ -576,7 +606,7 @@ def register_agent_tools(tool, agents, inspect):
             row = call(agents.require, agent_id)
             await running_sandbox(row['sandbox'])
             if call(agents.require, agent_id)['generation'] != row['generation']:
-                raise AgentError('Registration changed during sandbox inspection; retry with your own ID')
+                raise AgentError(REGISTRATION_CHANGED)
             return await agents.wait(agent_id, timeout_seconds)
         except AgentError as exc:
             raise ToolError(str(exc)) from None

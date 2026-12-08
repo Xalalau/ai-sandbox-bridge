@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
-from agents import AGENT_EVENT, AGENT_IDLE_SECONDS, AGENT_TOOLS, AgentError
+from agents import (AGENT_EVENT, AGENT_IDLE_SECONDS, AGENT_TOOLS, AgentError,
+                    register_agent_tools)
 from events import EVENT, EventError, Events
 from server import create_server, create_http_app, read_spec
 from test_events import KEY, SECRET, NEW_SECRET, Receiver, params
@@ -55,6 +57,213 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def connect(self, agent_id, sid=SID):
         self.agents.register(sid, agent_id)
         return await self.events.subscribe(subscription(agent_id, sid))
+
+    def tools(self):
+        # Exercise the same asynchronous handlers as the MCP server, while
+        # controlling exactly when the daemon's inspection completes.
+        handlers = {}
+
+        def tool(**kwargs):
+            def register(handler):
+                handlers[handler.__name__] = handler
+                return handler
+            return register
+
+        register_agent_tools(tool, self.agents, self.events.inspect)
+        return handlers
+
+    async def test_orphan_recovery_cancels_webhook_and_keeps_history(self):
+        await self.connect(A)
+        await self.connect(B)
+        old = self.agents.get(B)
+        mid = self.agents.send(A, B, 'old sandbox only', request_id='req')['message_id']
+        self.assertEqual(self.events.db.execute('SELECT count(*) FROM outbox').fetchone()[0], 1)
+
+        async def inspect(method, path, **kwargs):
+            if path.endswith('/' + SID):
+                raise ToolError('sandboxd HTTP 404: missing')
+            return {'state': 'running'}
+
+        self.rest.side_effect = inspect
+        tools = self.tools()
+        result = await tools['agent_register'](OTHER, B, receive_mode='poll')
+        self.assertTrue(result['created'])
+        self.assertEqual(result['sandbox_id'], OTHER)
+        self.assertEqual(result['receive_mode'], 'poll')
+        self.assertNotEqual(self.agents.get(B)['generation'], old['generation'])
+        self.assertIsNone(self.agents.subscription(B, self.now))
+        self.assertEqual(self.events.db.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
+        self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'cancelled')
+        self.assertEqual(self.agents.inbox(B)['messages'], [])
+        self.assertEqual(self.agents.inbox(B, message_id=mid)['messages'], [])
+        with self.assertRaises(AgentError):
+            self.agents.ack(B, [mid])
+        with self.assertRaises(AgentError):
+            self.agents.message_status(B, mid)
+
+        self.agents.register(OTHER, C, receive_mode='poll')
+        new = self.agents.send(C, B, 'new sandbox', request_id='req')['message_id']
+        self.assertEqual((await self.agents.wait(B))['messages'][0]['message_id'], new)
+        # Retrying registration refreshes the same generation and listener.
+        generation = self.agents.get(B)['generation']
+        result = await tools['agent_register'](OTHER, B)
+        self.assertFalse(result['created'])
+        self.assertEqual(result['receive_mode'], 'poll')
+        self.assertEqual(self.agents.get(B)['generation'], generation)
+        self.assertEqual(self.events.db.execute('SELECT count(*) FROM agent_messages').fetchone()[0], 2)
+
+    async def test_terminal_orphan_recovery_stops_old_waiter(self):
+        tools = self.tools()
+        for state in ('stopped', 'failed'):
+            with self.subTest(state=state):
+                self.agents.register(SID, B, receive_mode='poll')
+                generation = self.agents.get(B)['generation']
+                waiting = asyncio.create_task(self.agents.wait(B))
+                await asyncio.sleep(0)
+                self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'waiting')
+
+                async def inspect(method, path, **kwargs):
+                    return {'state': state if path.endswith('/' + SID) else 'running'}
+
+                self.rest.side_effect = inspect
+                result = await tools['agent_register'](OTHER, B, receive_mode='poll')
+                self.assertEqual(result['sandbox_id'], OTHER)
+                self.assertEqual(result['connection_status'], 'idle')
+                self.assertNotEqual(self.agents.get(B)['generation'], generation)
+                self.assertEqual((await asyncio.wait_for(waiting, 1))['status'], 'stopped')
+                self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'idle')
+                self.agents.unregister(B)
+
+    async def test_orphan_recovery_requires_definitive_inspection(self):
+        await self.connect(A)
+        await self.connect(B)
+        old = self.agents.get(B)
+        sub = self.agents.subscription(B, self.now)['id']
+        mid = self.agents.send(A, B, 'keep queued')['message_id']
+        tools = self.tools()
+        for outcome in ('running', 'starting', 'stopping', 'unknown', None,
+                        ToolError('sandboxd HTTP 401: unauthorized'),
+                        ToolError('sandboxd HTTP 403: forbidden'),
+                        ToolError('sandboxd HTTP 500: internal error'),
+                        ToolError('sandboxd HTTP 502: upstream error'),
+                        ToolError('sandboxd REST request failed'), TimeoutError()):
+            with self.subTest(outcome=outcome):
+                async def inspect(method, path, **kwargs):
+                    if path.endswith('/' + SID):
+                        if isinstance(outcome, Exception):
+                            raise outcome
+                        return {'state': outcome}
+                    return {'state': 'running'}
+
+                self.rest.side_effect = inspect
+                with self.assertRaisesRegex(ToolError, 'already registered in another sandbox'):
+                    await tools['agent_register'](OTHER, B, receive_mode='poll')
+                self.assertEqual(dict(self.agents.get(B)), dict(old))
+                self.assertEqual(self.agents.subscription(B, self.now)['id'], sub)
+                self.assertEqual(self.agents.message_status(A, mid)['delivery_state'], 'queued')
+                self.assertEqual(self.events.db.execute('SELECT count(*) FROM outbox').fetchone()[0], 1)
+
+    async def test_orphan_recovery_rechecks_new_sandbox_and_input(self):
+        self.agents.register(SID, B, receive_mode='poll')
+        self.agents.register(OTHER, C, receive_mode='poll')
+        old = self.agents.get(B)
+        other = self.agents.get(C)
+        tools = self.tools()
+        calls = 0
+
+        async def inspect(method, path, **kwargs):
+            nonlocal calls
+            if path.endswith('/' + SID):
+                return {'state': 'stopped'}
+            calls += 1
+            if calls == 2:
+                raise ToolError('sandboxd HTTP 403: forbidden')
+            return {'state': 'running'}
+
+        self.rest.side_effect = inspect
+        with self.assertRaisesRegex(ToolError, 'unavailable or unauthorized'):
+            await tools['agent_register'](OTHER, B, receive_mode='poll')
+        self.assertEqual(dict(self.agents.get(B)), dict(old))
+        self.assertEqual(dict(self.agents.get(C)), dict(other))
+
+        async def inspect(method, path, **kwargs):
+            return {'state': 'failed' if path.endswith('/' + SID) else 'running'}
+
+        self.rest.side_effect = inspect
+        with self.assertRaisesRegex(ToolError, 'description'):
+            await tools['agent_register'](OTHER, B, description='x' * 1025)
+        self.assertEqual(dict(self.agents.get(B)), dict(old))
+        self.agents.poll_enabled = False
+        with self.assertRaisesRegex(ToolError, 'disabled by tool policy'):
+            await tools['agent_register'](OTHER, B, receive_mode='poll')
+        self.assertEqual(dict(self.agents.get(B)), dict(old))
+
+    async def test_orphan_inspection_cannot_revoke_replaced_registration(self):
+        tools = self.tools()
+        for new_sid in (SID, OTHER, 'sbx_third'):
+            with self.subTest(new_sid=new_sid):
+                self.agents.register(SID, B, receive_mode='poll')
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def inspect(method, path, **kwargs):
+                    if path.endswith('/' + SID):
+                        entered.set()
+                        await release.wait()
+                        raise ToolError('sandboxd HTTP 404: missing')
+                    return {'state': 'running'}
+
+                self.rest.side_effect = inspect
+                attempt = asyncio.create_task(tools['agent_register'](OTHER, B, receive_mode='poll'))
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    self.agents.unregister(B)
+                    self.agents.register(new_sid, B, description='replacement', receive_mode='poll')
+                    replacement = dict(self.agents.get(B))
+                    release.set()
+                    with self.assertRaisesRegex(ToolError, 'Registration changed'):
+                        await asyncio.wait_for(attempt, 1)
+                    self.assertEqual(dict(self.agents.get(B)), replacement)
+                    self.assertTrue(self.agents.heartbeat(B)['accepts_messages'])
+                finally:
+                    release.set()
+                    if not attempt.done():
+                        attempt.cancel()
+                        await asyncio.gather(attempt, return_exceptions=True)
+                    self.agents.unregister(B)
+
+    async def test_send_cannot_cross_sandboxes_after_sender_reclaimed(self):
+        self.agents.register(SID, B, receive_mode='poll')
+        self.agents.register(OTHER, C, receive_mode='poll')
+        entered, release = asyncio.Event(), asyncio.Event()
+        old_calls = 0
+
+        async def inspect(method, path, **kwargs):
+            nonlocal old_calls
+            if path.endswith('/' + SID):
+                old_calls += 1
+                if old_calls == 1:
+                    entered.set()
+                    await release.wait()
+                    return {'state': 'running'}
+                return {'state': 'stopped'}
+            return {'state': 'running'}
+
+        self.rest.side_effect = inspect
+        tools = self.tools()
+        sending = asyncio.create_task(tools['agent_send'](B, C, 'stale send'))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await tools['agent_register'](OTHER, B, receive_mode='poll')
+            release.set()
+            with self.assertRaisesRegex(ToolError, 'Registration changed'):
+                await asyncio.wait_for(sending, 1)
+            self.assertEqual(self.agents.inbox(C)['messages'], [])
+            self.assertEqual(self.agents.get(B)['sandbox'], OTHER)
+        finally:
+            release.set()
+            if not sending.done():
+                sending.cancel()
+                await asyncio.gather(sending, return_exceptions=True)
 
     async def test_registration_requires_verified_callback(self):
         pending = self.agents.register(SID, A)
@@ -352,6 +561,38 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_fastmcp_reclaims_missing_sandbox_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = Events(Path(root) / 'db.sqlite3', 'key', sender=Receiver())
+            service.agents.register(SID, B, receive_mode='poll')
+            # Reproduce a bridge restart: the durable registration survives,
+            # but the old sandbox and process-local polling state do not.
+            await service.stop()
+            service = Events(Path(root) / 'db.sqlite3', 'key', sender=Receiver())
+            self.assertEqual(service.agents.get(B)['sandbox'], SID)
+            self.assertIsNone(service.agents.poll_presence(B))
+            requests = []
+
+            def respond(req):
+                requests.append(req.url.path)
+                if req.url.path.endswith('/' + SID):
+                    return httpx.Response(404, json={'message': 'missing'})
+                return httpx.Response(200, json={'data': {'state': 'running'}})
+
+            async with httpx.AsyncClient(base_url='http://sandboxd:8070',
+                    transport=httpx.MockTransport(respond)) as daemon:
+                server = create_server(read_spec(), 'http://sandboxd:8070', 'rest-key',
+                                       client=daemon, enabled=EXPECTED_TOOLS, events=service)
+                async with Client(server) as client:
+                    registered = await client.call_tool('agent_register', {
+                        'sandbox_id': OTHER, 'agent_id': B, 'receive_mode': 'poll'})
+                    self.assertTrue(registered.structured_content['created'])
+                    self.assertEqual(registered.structured_content['sandbox_id'], OTHER)
+                    self.assertEqual(requests, ['/api/v1/sandboxes/' + OTHER,
+                                                '/api/v1/sandboxes/' + SID,
+                                                '/api/v1/sandboxes/' + OTHER])
+            await service.stop()
+
     async def test_real_fastmcp_tools(self):
         with tempfile.TemporaryDirectory() as root:
             service = Events(Path(root) / 'db.sqlite3', 'key', sender=Receiver())
