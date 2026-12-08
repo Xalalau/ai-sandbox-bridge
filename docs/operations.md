@@ -70,7 +70,7 @@ MCP_TOOL_WHITELIST=all
 MCP_TOOL_BLACKLIST=
 ```
 
-`all` means the 52 reviewed tools, never the entire daemon API. `none` or an empty value disables all tools. Use comma-separated names to select a subset. The blacklist is applied last. Unknown names cause startup to fail. For example:
+`all` means the 53 reviewed tools, never the entire daemon API. `none` or an empty value disables all tools. Use comma-separated names to select a subset. The blacklist is applied last. Unknown names cause startup to fail. For example:
 
 ```dotenv
 MCP_TOOL_WHITELIST=all
@@ -121,7 +121,7 @@ Alternatively, set `MCP_TOOL_WHITELIST=sandbox_create,sandbox_exec,sandbox_uploa
 | `agent_unregister` | Remove an agent and revoke its subscriptions |
 | `agent_message_status` | Inspect notification delivery and recipient acknowledgment |
 
-See [MCP Events and multi-agent groups](events.md) for the two-hour inactivity limit, callback verification and client requirements. Disabling events hides the nine agent tools.
+See [MCP Events and multi-agent groups](events.md) for the two-hour inactivity limit, callback verification, the 4 × 240-second long-polling fallback and client requirements. Disabling events hides the ten agent tools (including the long-polling fallback).
 
 There is no `sandbox_screenshot` tool. Global administrative operations (S3 credentials, image and snapshot deletion), SSE execution, and WebSocket terminals are not exposed. `sandbox_create` respects daemon defaults, including TTL. OpenAPI-generated tool parameters are not necessarily identical to those of the original Go MCP server.
 

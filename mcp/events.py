@@ -248,6 +248,8 @@ class Events:
             self.task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.task
+        for aid in tuple(self.agents.polls):
+            self.agents.end_poll(aid)
         self.db.close()
 
     def cancel_subscription(self, sub_id):
@@ -341,6 +343,8 @@ class Events:
                 agent = self.agents.require(aid, now)
                 if agent['sandbox'] != sid:
                     raise AgentError('Agent belongs to a different sandbox')
+                if self.agents.poll_presence(aid, agent):
+                    raise AgentError('Agent uses long polling; explicitly register receive_mode=events before subscribing')
                 generation = agent['generation']
             except AgentError as exc:
                 raise invalid(str(exc)) from None
@@ -367,6 +371,8 @@ class Events:
                 row = self.agents.get(aid, now)
                 if row is None or row['generation'] != generation or row['sandbox'] != sid:
                     raise invalid('Agent registration changed during verification; register and subscribe again')
+                if self.agents.poll_presence(aid, row):
+                    raise invalid('Agent switched to long polling during verification')
                 # An agent ID has one active callback. Replacing it revokes the
                 # old destination and its queued notifications, not its inbox.
                 for old in self.db.execute("""SELECT id FROM subscriptions WHERE owner=? AND event_name=?

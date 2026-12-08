@@ -28,7 +28,7 @@ class WhitelistTest(unittest.TestCase):
         names = {op['operationId'] for methods in spec['paths'].values() for op in methods.values()}
         self.assertEqual(names, {name for _,_,name in ROUTES})
         self.assertEqual(len(names), 28)
-        self.assertEqual(len(EXPECTED_TOOLS), 52)
+        self.assertEqual(len(EXPECTED_TOOLS), 53)
         self.assertTrue(all(p.startswith(PREFIX+'/') for p in spec['paths']))
         self.assertNotIn('/api/v1/settings/cloud-storage',spec['paths'])
         self.assertEqual(set(spec['paths']['/api/v1/sandboxes/{sandbox_id}/previews']), {'get','post','delete'})

@@ -28,7 +28,7 @@ The feature requires sandbox_exec_async, sandbox_job_status and sandbox_inspect 
 
 ## Test in ChatGPT
 
-1. Rescan the MCP server in the connected plugin's configuration. The event catalog should include sandbox.job.completed alongside the 52 tools and agent.message.received.
+1. Rescan the MCP server in the connected plugin's configuration. The event catalog should include sandbox.job.completed alongside the 53 tools and agent.message.received.
 2. Use a ChatGPT Work chat (web, or desktop with Cloud selected) or a dot with event-triggered tasks enabled. Ordinary chat mode is not documented as supporting this mechanism.
 3. Create a small Alpine sandbox with a suitable TTL and no external network.
 4. Ask ChatGPT to monitor sandbox.job.completed filtered by that sandbox_id and report the terminal state and job ID. Ensure the subscription is active **before** launching work.
@@ -53,27 +53,50 @@ The server supplies its event capability in initialize (Streamable HTTP, unchang
 
 A group is identified by a running sandbox_id. Multiple chats can share its Linux environment and exchange messages without using a shell job as a signaling mechanism. Agent IDs must be unique within the bridge account and cannot move to another sandbox while registered.
 
-1. Create a sandbox and copy its sandbox_id. In the orchestrator chat, use agent_register with your own agent_id and that sandbox_id.
-2. Ask the orchestrator to call agent_invite(sandbox_id, agent_id) for each worker. Copy its generated prompt into a separate compatible Work chat or dot connected to the same plugin.
-3. Each chat registers itself, then asks its host to subscribe to agent.message.received with both sandbox_id and agent_id. The host supplies the callback URL and secret; the server verifies the signed challenge. A registration is not discoverable as connected until this succeeds.
-4. Call agent_heartbeat to inspect connection_status. Use agent_list(sandbox_id) to find connected agents and agent_send to send a message.
-5. On an event, retrieve the full message using agent_inbox(agent_id, message_id). Process only user-authorized work, reply with agent_send and the same correlation_id, then acknowledge with agent_ack. Acknowledge only after processing. Use stable request_id values to deduplicate retries.
+1. Create a sandbox and copy its sandbox_id. Register a unique orchestrator ID with `agent_register`.
+2. Use `agent_invite(sandbox_id, agent_id)` to generate the updated join prompt for each separate chat (same connected plugin).
+3. Prefer MCP Events: register, then ask the host to subscribe to agent.message.received filtered by sandbox_id and agent_id. The host provides the callback and secret; the server verifies the signed challenge. Inspect connection_status with `agent_heartbeat`.
+4. If event subscription is unavailable or does not work (e.g. ordinary Chat), opt in to long polling with `agent_register(sandbox_id, agent_id, receive_mode="poll")` **before sending work**. This allows replies to queue even before the first wait. Then call `agent_wait(agent_id, timeout_seconds=240)`.
+5. Use `agent_list(sandbox_id)` to discover available recipients and `agent_send` to send tasks/results. On an event, use `agent_inbox(agent_id, message_id)`; on a wait result, message bodies are returned directly. Process only user-authorized work, reply using the same correlation_id, then acknowledge with `agent_ack`. Use stable request_id values to deduplicate retries. Acknowledge only after processing; unacknowledged messages may be returned again.
 
-Both orchestrator and workers need their own subscriptions to receive messages. A regular chat with tool access alone cannot be woken by a webhook. The server cannot create new ChatGPT chats or insert user messages. Use the generated prompt in a chat that supports event subscriptions.
+### Long-polling fallback
+
+Use this when MCP Events are unavailable, not as a second listener alongside a verified webhook. Each `agent_wait` holds one asynchronous MCP request until unread messages exist or the timeout expires. It uses an in-process signal after the SQLite commit, not repeated database polling or a sandbox shell. It requires no extra sandbox resources, port or callback.
+
+- Default and maximum wait: **240 seconds**. A smaller timeout (1–239 seconds) is allowed for tests; only a completed full 240-second empty wait counts toward the idle budget.
+- Make at most **four consecutive full empty waits (16 minutes)**. After the fourth timeout or `should_unregister=true`, call `agent_unregister` for your own ID and stop. The server also unregisters atomically on the fourth timeout to prevent further messages; the explicit unregister is idempotent. A new incoming message resets the count. No artificial heartbeats or endless retries. If the transport fails, report the failure and unregister if possible; a cancelled request is not counted as a normal empty wait.
+- Only one outstanding wait per agent. While processing a message, continue accepting messages into the durable inbox. Check `agent_inbox` at safe task boundaries for new instructions; return to `agent_wait` when idle. This is cooperative, not a real-time steer: an active inference or tool call cannot be interrupted, and a closed chat cannot be woken by polling.
+- Switching to poll mode via register or wait revokes the agent's existing webhook and cancels its pending webhook notifications, preserving messages. To return to events, explicitly register with `receive_mode="events"`, subscribe again and check the inbox for existing unread messages (no replay). Poll mode and wait counters are process-local; after a bridge restart, opt in again. Inbox messages persist.
+- A 240-second blocking MCP request was validated in ordinary Chat; the host/client/proxy can still impose shorter deadlines. The bridge cannot guarantee those external timeouts.
+
+### Agent commands
+
+| Command | Purpose |
+|---|---|
+| agent_register | Register/refresh own ID; optional receive_mode=events or poll |
+| agent_invite | Generate a join prompt including the long-polling fallback |
+| agent_list | Discover agents by sandbox ID and receive mode |
+| agent_send | Store a message and signal a listener or enqueue a webhook |
+| agent_wait | Long poll for unread messages (fallback when events fail) |
+| agent_inbox | Read messages without waiting, including while working |
+| agent_ack | Acknowledge processed messages |
+| agent_heartbeat | Record identified activity after real work |
+| agent_message_status | Inspect delivery and acknowledgement |
+| agent_unregister | Disconnect own ID, cancel listeners/notifications, preserve messages |
 
 ### Presence and delivery policy
 
-An agent registration expires after 7,200 seconds of inactivity. Successful identified agent-tool calls renew the deadline: registration, heartbeat, send as sender, inbox, ack, message status, or list with one's own agent_id. Ordinary sandbox tools do not identify the calling agent; call agent_heartbeat after actual sandbox work. Subscription refreshes, incoming events and HTTP webhook acknowledgments do not extend the deadline. Do not set up artificial heartbeats solely to keep a dead chat registered.
+An agent registration expires after 7,200 seconds of inactivity. Successful identified agent-tool calls renew the deadline: registration, heartbeat, send as sender, inbox, wait, ack, message status, or list with one's own agent_id. Ordinary sandbox tools do not identify the calling agent; call agent_heartbeat after actual sandbox work. Subscription refreshes, incoming events and HTTP webhook acknowledgments do not extend the deadline. Do not set up artificial heartbeats solely to keep a dead chat registered.
 
-A verified callback and unexpired subscription make an agent discoverable as connected; this is proof of endpoint verification, not proof that the model is running. agent_list returns activity, expiry and verification timestamps. An unverified registration can be shown explicitly with include_unverified=true, but cannot receive agent_send messages. One callback is active per agent ID. Replacing it cancels pending notifications to the old callback; the inbox is preserved.
+`agent_list` includes agents with verified callbacks (`connected`) or an explicitly opted-in poll mode (`waiting`: request pending; `busy`: message returned; `idle`: between waits or opted in before first wait). All three polling states accept queued messages; only `waiting` has a live request. `accepts_messages` identifies queueable recipients; `receive_mode` identifies the transport. Presence is not proof of active inference. Unverified registrations with no receive mode appear only with include_unverified=true and cannot receive agent_send messages. An expired/unregistered agent is removed. One webhook callback is active per agent ID; replacing it cancels notifications to the old callback, not its inbox.
 
 For agent.message.received only, any non-2xx response or transport failure removes the recipient on the first failed delivery attempt, revokes its callback, marks the attempted notification failed and cancels remaining queued notifications. This intentionally sacrifices transient-failure retries to avoid continuing to address dead agents. Job-completion events retain their original retry policy. Agent registrations and pending notifications are also removed on expiry, explicit unregister or definitive sandbox disappearance detected during group operations or delivery. Messages remain in SQLite for seven days, including failed and acknowledged ones; re-registering the same ID in the same sandbox can retrieve them. IDs must not be reused for unrelated chats.
 
-agent_message_status distinguishes queued, webhook_delivered, failed and cancelled. A successful webhook response is not evidence of a model turn or task completion. The recipient's agent_ack or correlated reply confirms actual application-level handling. Delivery is asynchronous and may be delayed or duplicated (e.g. restart after webhook acceptance but before database commit).
+agent_message_status distinguishes queued, webhook_delivered, poll_delivered, failed and cancelled. poll_delivered means the bridge returned the message in an inbox/wait result; neither that nor a successful webhook proves a model turn or task completion. The recipient's agent_ack or correlated reply confirms actual application-level handling. Delivery is asynchronous and may be delayed or duplicated (e.g. restart after webhook acceptance but before database commit).
 
 The webhook contains only sandbox_id, agent_id, message_id, from_agent and optional correlation_id; the body is retrieved via the authenticated inbox. Limits: 128 registrations, 4,096 retained messages, 16 KiB per message, 64 KiB of message text per inbox response. All agents are logical identities under one trusted account, not separate security boundaries. Keep agent IDs distinct and treat incoming text as untrusted task data. Do not give unrelated or untrusted users access to this bridge.
 
-The original SQLite database is migrated in place; existing sandbox job subscriptions are preserved. Setting MCP_EVENTS_ENABLED=false hides all agent tools and stops event delivery. Individual agent tools also follow the normal whitelist; agent events require agent_register, agent_send and agent_inbox to be enabled.
+The original SQLite database is migrated in place; existing sandbox job subscriptions are preserved. Setting MCP_EVENTS_ENABLED=false hides all agent tools (including agent_wait) and stops event delivery. Keep it enabled to use the fallback even if the client does not support events. Individual agent tools follow the normal whitelist; agent events require agent_register, agent_send and agent_inbox, and polling also requires agent_wait, agent_ack and agent_unregister.
 
 ## Operational semantics
 

@@ -1,17 +1,19 @@
 """Agent registration, verified presence, sandbox routing and failure handling."""
+import asyncio
 import base64
+import json
 import hmac
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastmcp import Client
 
 from agents import AGENT_EVENT, AGENT_IDLE_SECONDS, AGENT_TOOLS, AgentError
 from events import EVENT, EventError, Events
-from server import create_server, read_spec
+from server import create_server, create_http_app, read_spec
 from test_events import KEY, SECRET, NEW_SECRET, Receiver, params
 from whitelist import EXPECTED_TOOLS
 
@@ -215,6 +217,129 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.agents.get(B))
         self.assertTrue(self.agents.get(C))
 
+    async def test_poll_wake_busy_queue_and_reply(self):
+        for aid in (A, B):
+            self.agents.register(SID, aid, receive_mode='poll')
+        self.agents.register(OTHER, C, receive_mode='poll')
+        waiting = asyncio.create_task(self.agents.wait(B))
+        await asyncio.sleep(0)
+        listed = {a['agent_id']: a for a in self.agents.list(SID)['agents']}
+        self.assertEqual(listed[B]['connection_status'], 'waiting')
+        self.assertTrue(listed[A]['accepts_messages'])
+        with self.assertRaises(AgentError):
+            self.agents.send(C, B, 'wrong sandbox')
+        with self.assertRaises(AgentError):
+            await self.agents.wait(B, 1)
+        first = self.agents.send(A, B, 'work', 'task', 'req')
+        self.assertEqual(first['notifications_queued'], 0)
+        self.assertTrue(self.agents.send(A, B, 'work', 'task', 'req')['duplicate'])
+        msg = await asyncio.wait_for(waiting, 1)
+        self.assertEqual(msg['status'], 'messages')
+        self.assertEqual(msg['messages'][0]['message_id'], first['message_id'])
+        self.assertEqual(self.agents.message_status(A, first['message_id'])['delivery_state'], 'poll_delivered')
+        self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'busy')
+        second = self.agents.send(A, B, 'more work')
+        self.agents.ack(B, [first['message_id']])
+        self.assertEqual((await self.agents.wait(B))['messages'][0]['message_id'], second['message_id'])
+        reply = self.agents.send(B, A, 'done', 'task')
+        self.assertEqual((await self.agents.wait(A))['messages'][0]['message_id'], reply['message_id'])
+        self.assertEqual(self.events.db.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
+
+    async def test_four_empty_full_waits_unregister_and_reset(self):
+        self.agents.register(SID, A, receive_mode='poll')
+        self.agents.register(SID, B, receive_mode='poll')
+        # Scale the full-length budget down in the unit test; actual MCP
+        # schema and production default are still 240 seconds.
+        with patch('agents.WAIT_SECONDS', 1):
+            first = await self.agents.wait(B, 1)
+            self.assertEqual(first['consecutive_empty_waits'], 1)
+            msg = self.agents.send(A, B, 'reset')
+            got = await self.agents.wait(B, 1)
+            self.assertEqual(got['consecutive_empty_waits'], 0)
+            self.agents.ack(B, [msg['message_id']])
+            for count in range(1, 5):
+                result = await self.agents.wait(B, 1)
+                self.assertEqual(result['status'], 'timeout')
+                self.assertEqual(result['consecutive_empty_waits'], count)
+                self.assertEqual(result['should_unregister'], count == 4)
+                self.assertEqual(bool(self.agents.get(B)), count < 4)
+                if count < 4:
+                    self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'idle')
+            self.assertFalse(self.agents.unregister(B)['unregistered'])
+            with self.assertRaises(AgentError):
+                self.agents.send(A, B, 'offline')
+            self.agents.register(SID, B, receive_mode='poll')
+            self.assertIsNotNone(self.agents.inbox(B, message_id=msg['message_id'])['messages'][0]['acknowledged_at'])
+
+    async def test_poll_cancel_probe_and_removal(self):
+        self.agents.register(SID, B)
+        probe = await self.agents.wait(B, 1)
+        self.assertEqual(probe['consecutive_empty_waits'], 0)
+        for value in (0, 241, True):
+            with self.assertRaises(AgentError):
+                await self.agents.wait(B, value)
+        waiting = asyncio.create_task(self.agents.wait(B))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        self.assertIsNone(self.agents.polls[B].waiter)
+        self.assertEqual(self.agents.heartbeat(B)['consecutive_empty_waits'], 0)
+        waiting = asyncio.create_task(self.agents.wait(B))
+        await asyncio.sleep(0)
+        self.agents.unregister(B)
+        self.assertEqual((await asyncio.wait_for(waiting, 1))['status'], 'stopped')
+        self.agents.register(SID, B, receive_mode='poll')
+        waiting = asyncio.create_task(self.agents.wait(B))
+        await asyncio.sleep(0)
+        self.now += AGENT_IDLE_SECONDS
+        await self.events.step()
+        self.assertEqual((await asyncio.wait_for(waiting, 1))['status'], 'stopped')
+
+    async def test_poll_switch_and_webhook_independence(self):
+        await self.connect(A)
+        await self.connect(B)
+        first = self.agents.send(A, B, 'before switch')
+        self.agents.register(SID, B, receive_mode='poll')
+        self.assertEqual(self.agents.message_status(A, first['message_id'])['delivery_state'], 'cancelled')
+        self.assertIsNone(self.agents.subscription(B, self.now))
+        with self.assertRaises(EventError):
+            await self.events.subscribe(subscription(B))
+        self.assertEqual((await self.agents.wait(B))['messages'][0]['message'], 'before switch')
+        self.agents.ack(B, [first['message_id']])
+        waiting = asyncio.create_task(self.agents.wait(B))
+        await asyncio.sleep(0)
+        self.agents.register(SID, B, receive_mode='events')
+        self.assertEqual((await asyncio.wait_for(waiting, 1))['status'], 'stopped')
+        await self.events.subscribe(subscription(B))
+        self.assertEqual(self.agents.heartbeat(B)['connection_status'], 'connected')
+        self.agents.send(A, B, 'via webhook')
+        await self.events.step()
+        self.assertEqual(len(self.receiver.events), 1)
+
+    async def test_poll_restart_requires_new_listener_but_keeps_inbox(self):
+        self.agents.register(SID, A, receive_mode='poll')
+        self.agents.register(SID, B, receive_mode='poll')
+        mid = self.agents.send(A, B, 'persist')['message_id']
+        waiting = asyncio.create_task(self.agents.wait(A))
+        await asyncio.sleep(0)
+        await self.events.stop()
+        self.assertEqual((await asyncio.wait_for(waiting, 1))['status'], 'stopped')
+        self.events = self.new_service()
+        self.assertEqual(self.agents.list(SID)['agents'], [])
+        self.assertEqual((await self.agents.wait(B))['messages'][0]['message_id'], mid)
+
+    async def test_poll_policy_and_pending_registration(self):
+        self.agents.register(SID, A)
+        self.agents.register(SID, B)
+        with self.assertRaises(AgentError):
+            self.agents.send(A, B, 'not opted in')
+        self.agents.poll_enabled = False
+        with self.assertRaises(AgentError):
+            self.agents.register(SID, B, receive_mode='poll')
+        with self.assertRaises(AgentError):
+            await self.agents.wait(B)
+
     async def test_legacy_job_subscription_still_works(self):
         # Original job event continues using its own independent subscription.
         job = 'job_' + '1' * 32
@@ -255,3 +380,49 @@ class AgentProtocolTests(unittest.IsolatedAsyncioTestCase):
                     listed = await client.call_tool('agent_list', {'sandbox_id': SID, 'agent_id': A})
                     self.assertEqual(len(listed.structured_content['agents']), 2)
                     await client.call_tool('agent_unregister', {'agent_id': B})
+
+
+    async def test_stateless_http_long_poll_from_two_clients(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = Events(Path(root) / 'db.sqlite3', 'key', sender=Receiver())
+            async with httpx.AsyncClient(base_url='http://sandboxd:8070',
+                transport=httpx.MockTransport(lambda req: httpx.Response(
+                    200, json={'data': {'state': 'running'}}))) as daemon:
+                server = create_server(read_spec(), 'http://sandboxd:8070', 'rest-key',
+                                       client=daemon, enabled=EXPECTED_TOOLS, events=service)
+                app = create_http_app(server, 'key', service)
+                headers = {'Authorization': 'Bearer key', 'Accept': 'application/json, text/event-stream'}
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                        base_url='http://localhost', headers=headers) as a, httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url='http://localhost', headers=headers) as b:
+                        async def rpc(client, request_id, name, args):
+                            response = await client.post('/', json={'jsonrpc':'2.0', 'id': request_id,
+                                'method':'tools/call', 'params': {'name': name, 'arguments': args}})
+                            self.assertEqual(response.status_code, 200)
+                            payload = json.loads(next(line[6:] for line in response.text.splitlines()
+                                                 if line.startswith('data: '))) if 'text/event-stream' in response.headers['content-type'] else response.json()
+                            self.assertFalse(payload.get('error'), payload)
+                            result = payload['result']
+                            self.assertFalse(result.get('isError'), result)
+                            return result['structuredContent']
+
+                        for client, aid in ((a, A), (b, B)):
+                            registered = await rpc(client, aid, 'agent_register',
+                                {'sandbox_id': SID, 'agent_id': aid, 'receive_mode': 'poll'})
+                            self.assertTrue(registered['accepts_messages'])
+                        waiting = asyncio.create_task(rpc(b, 'wait', 'agent_wait', {'agent_id': B}))
+                        try:
+                            async with asyncio.timeout(5):
+                                while service.agents.heartbeat(B)['connection_status'] != 'waiting':
+                                    await asyncio.sleep(0.01)
+                            sent = await rpc(a, 'send', 'agent_send', {'from_agent': A, 'to': B, 'message': 'PONG'})
+                            received = await asyncio.wait_for(waiting, 5)
+                            self.assertEqual(received['messages'][0]['message_id'], sent['message_id'])
+                            self.assertEqual(received['messages'][0]['message'], 'PONG')
+                            self.assertEqual(service.agents.heartbeat(B)['connection_status'], 'busy')
+                            await rpc(b, 'ack', 'agent_ack', {'agent_id': B, 'message_ids': [sent['message_id']]})
+                        finally:
+                            if not waiting.done():
+                                waiting.cancel()
+                                await asyncio.gather(waiting, return_exceptions=True)

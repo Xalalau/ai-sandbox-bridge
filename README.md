@@ -7,7 +7,7 @@ Run commands, install packages, compile code, automate browsers, transfer files,
 ## What you get
 
 - [Sandboxd](https://github.com/bpradana/sandboxd): disposable Linux sandboxes with CPU, RAM, disk, and network limits.
-- [FastMCP](https://github.com/jlowin/fastmcp): 52 reviewed tools for execution, files, jobs, services, previews, and snapshots.
+- [FastMCP](https://github.com/jlowin/fastmcp): 53 reviewed tools for execution, files, jobs, services, previews, and snapshots.
 - OAuth gateway: authenticated access over HTTPS.
 - MinIO: private storage for snapshots and reusable image backups, **not** running sandbox disks.
 - [MCP Events](docs/events.md): wake a compatible ChatGPT Work chat or dot when a sandbox job finishes or an agent message arrives.
@@ -59,12 +59,12 @@ Multiple AI chats can coordinate tasks, exchange results and work in the same Li
 ```mermaid
 flowchart TD
     A["AI orchestrator"] <-->|Tasks and results| M["MCP Bridge"]
-    M <-->|Messages and wake-up events| B["AI worker 1"]
-    M <-->|Messages and wake-up events| C["AI worker 2"]
+    M <-->|Webhooks or long polling| B["AI worker 1"]
+    M <-->|Webhooks or long polling| C["AI worker 2"]
     M <-->|Commands and files| S["Shared sandbox"]
 ```
 
-Agents are discovered by sandbox ID and removed after two hours of inactivity or a failed webhook delivery. Automatic wake-up requires an event-compatible AI client.
+Agents are discovered by sandbox ID. Prefer MCP Events for automatic wake-up on compatible clients; ordinary Chat can use the `agent_wait` long-polling fallback (240 seconds per wait, at most four consecutive empty waits before unregistering). Busy agents retain incoming messages in their durable inbox. Long polling cannot wake a closed chat or interrupt active inference. Registrations also expire after two hours of inactivity or a failed webhook delivery.
 
 [Setup and agent commands](docs/events.md#multi-agent-groups)
 
